@@ -305,6 +305,14 @@ PYTHONPATH=python python3 examples/serving/compare.py --prediction "$report" --t
   --normal "$clean" --observed "$observed"
 ```
 
+多格复查使用[汇总示例](../../examples/serving/report.py)。CSV 每行是一份预测，`panel` 和 `line` 是实验组和模型名称，`target` 对应报告里的目标名。`prediction_report` 填预测报告路径，`normal_observations` 填干净计时路径的 JSON 数组。需要内存评分时加一列 `observation`，每行填写单独采样的正常记录路径。相对路径从命令当前目录解析。
+
+```bash
+PYTHONPATH=python python3 examples/serving/report.py cells.csv > summary.csv
+```
+
+示例从原始报告和正常记录重算，忽略表里已有的分数。输出中 `line` 留空的行汇总该组全部预测。同一目标用两份来源预测时计两格，不能当成两次独立实测。逐卡和最大单卡单列。`planned` 包含缺测，`valid` 是可评分项数，`scored_` 开头的统计量只覆盖可评分项。
+
 ### SGLang 输入分支观察
 
 已有兼容的 SGLang 推理环境可安装输入探针；SGLANG_RUNTIME_IMAGE 指向该环境，不是纯 modeling 镜像：
