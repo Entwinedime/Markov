@@ -1,15 +1,17 @@
 # 内存占用、KT 精度与瓶颈识别 · 当前状态
 
-更新于 2026-12-17。**阶段二完成开发验证，正在分层交付。** 当前分支 `rebuild`，上一阶段已推送 `144753b`。原有 `stage3-docs/` 未改动。
+更新于 2026-12-17。**三阶段执行和联合验证完成，带限制交付。** 预测实现为 `rebuild` 的 `5b06d18`。此后只增加离线复算示例及说明，未据新结果调整模型、输入或判据。完整数据见[结果报告](../../../data/memory_kt_bottlenecks_20261217/results.md)。
 
 ## 当前资格
 
-- 已通过两个框架的独立校准、正式预测、搜索及面板核对。[八卡复查](../../../data/memory_kt_bottlenecks_20261217/stage_b/calibration/memory/qwen32b/tp8_observer_check/calibration/captures/1/memory_observation.json)正式期主机 3 轮完整，首个正式请求仍未覆盖。内存峰值不用于保证启动安全。
-- KT 七组干净校准共 38 个正式请求，整套资源留出前向 WAPE 8.77% → 2.15%，整条输入留出 4.91% → 2.25%。只能作为开发证据。小幅 Decode 差异、单改池数的收益仍不确定。
-- [两框架路径核对](../../../data/memory_kt_bottlenecks_20261217/stage_b/bottlenecks/audit.json)与原成本回放一致。模拟缩短后台工作未必加快 HTTP。配置干预待正常实测。
+- [独立计时](../../../data/memory_kt_bottlenecks_20261217/stage_c/evaluation/cells.csv)使用 4 份基准、14 个目标和 24 次正常计时。20 格中 19 格低于 10%，同样 19 格不超过 15%，WAPE 3.110%。KT 两基准各预测相同 6 个目标，12 格全低于 10%，最大 3.698%，WAPE 从 2.293% 降到 1.755%。4 格退步都指向 128 线程。
+- [历史回归](../../../data/memory_kt_bottlenecks_20261217/stage_c/historical_evaluation/time_summary.csv)原 110、315、12 格分别有 104、315、10 格低于 10%。KT 原 36 格全低于 10%，上一批 128/8/24 和 128/8/32 仍为 15.401%、15.203%。原 9 个资源不可行候选没有转为成功。
+- [正式峰值](../../../data/memory_kt_bottlenecks_20261217/stage_c/evaluation/memory.csv)来自 14 次单独观测。14 组主机和 42 项逐卡均 ≤15%，最大分别为 4.971% 和 0.358%。按预测格计为 20 组主机和 48 项逐卡。瞬时峰值、到峰时刻、启动容量及排空没有同等保证。
+- [配置对照](../../../data/memory_kt_bottlenecks_20261217/stage_c/evaluation/interventions.csv)中，两组 TP 和四组线程对照方向一致。增驻留的判断受来源影响，增池数的耗时区间重叠。详细路径可选，20 条完整 HTTP 路径均闭合。已备好数据时，8B 和 KT 的命令行及面板导出均在 7 秒内。
+- [累计资源](../../../data/memory_kt_bottlenecks_20261217/consumption.json)为 4 次基准、11 次独立采集、48 次正常与诊断，共 63 次尝试，含 1 次失败。设备与相关处理累计 5.01 小时。无运行中的本窗任务。
 
-## 从哪里继续
+## 遗留限制
 
-1. 核对阶段二远端提交。固定本轮输入、[独立模型](../../../data/memory_kt_bottlenecks_20261217/stage_b/performance/review.json)和规则，复算 [437 格历史](../../../data/memory_kt_bottlenecks_20261217/stage_a/reference/historical_eligibility.json)，从[四个新来源](../../../data/memory_kt_bottlenecks_20261217/inputs/scenarios/index.json)预测 20 格。先保存旧新结果和干预判断，再启动 22 次干净测量、14 次内存观察。
-2. [已用预算](../../../data/memory_kt_bottlenecks_20261217/consumption.json)含 10 次正常及诊断、11 次独立采集。共享采样结束。上限 6 次 base、48 次正常及诊断，总计 65 次。设备严格串行。
-3. KT 逐格 APE <10%，内存逐域 ≤15%，另报时间 ≤15% 的比例。保留失败、反向、不可区分及缺项。未见请求的三项验收均待执行。
+1. 32B 八卡设备组高估 16.812%，缓存配置排序受影响。后续先对齐尾页释放、下一次分配和准备规格。历史 KT 慢点需控制线程集合、实际驻留页和输入，分辨同配置偏差和线程收益高估。
+2. KT 由 4 池增至 8 池的主机峰值实测增加 3.32 GiB，模型未体现。复核主进程匿名页和文件映射。正式单次采样不保证部署容量，也不支持把池数差直接解释成缓冲区大小。
+3. 限定本机、串行、固定输出、已覆盖的布局和独立校准。修改模型后需另选新请求验证。没有对外认证或跨硬件精度结论。原有未跟踪目录 `stage3-docs/` 未改动。
