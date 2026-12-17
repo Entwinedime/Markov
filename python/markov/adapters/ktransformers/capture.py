@@ -15,6 +15,9 @@ from markov.instrumentation.http import SerialHttpClient, encode_inputs, inferen
 from markov.adapters.ktransformers.probe import TIMING_SCOPE
 
 
+KV_POOL_DEFAULTS = {"page_size": 128, "mem_fraction_static": 0.81}
+
+
 def auxiliary_mounts(configuration):
     template = Path(configuration["kt_weight_path"])
     if not template.is_absolute() or "{layer_idx}" not in template.name:
@@ -65,14 +68,13 @@ def server_arguments(deployment, configuration, *, calibration=False):
         "device": "npu",
         "attention_backend": "ascend",
         "moe_a2a_backend": "none",
-        "page_size": 128,
+        **KV_POOL_DEFAULTS,
         "quantization": "compressed-tensors",
         "disable_shared_experts_fusion": True,
         "trust_remote_code": True,
         "disable_radix_cache": True,
         "disable_cuda_graph": True,
         "disable_overlap_schedule": True,
-        "mem_fraction_static": 0.81,
         "context_length": 65536,
         "max_prefill_tokens": 65535,
         "chunked_prefill_size": 32768,

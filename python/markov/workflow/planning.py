@@ -32,7 +32,11 @@ def plan_prediction(request: PredictionRequest) -> dict[str, Any]:
             for deployment in deployments.values():
                 selected = store.selected_models(asdict(deployment))
                 costs.append(
-                    {"deployment": asdict(deployment), "response_count": len(selected["models"]) if selected else 0}
+                    {
+                        "deployment": asdict(deployment),
+                        "response_count": len(selected["models"]) if selected else 0,
+                        "memory_observations": len(selected["memory_evidence"]) if selected else 0,
+                    }
                 )
         finally:
             store.close()
@@ -84,5 +88,6 @@ def plan_prediction(request: PredictionRequest) -> dict[str, Any]:
             "output": str(request.execution.output),
             "memory_limit_gib": request.execution.memory_limit_gib,
             "record_graph": request.execution.record_graph,
+            "bottlenecks": request.execution.bottlenecks,
         },
     }

@@ -10,7 +10,7 @@ from markov.artifacts.performance import PerformanceData
 from markov.artifacts.request import Deployment, PredictionRequest, read_json
 from markov.artifacts.writing import write_json
 from markov.workflow.device_task import CaptureBudgetExceeded, DeviceTask
-from markov.workflow.performance import ADAPTERS, maintain_performance
+from markov.workflow.performance import ADAPTERS, maintain_performance, required_variables
 
 
 class PerformancePreparation:
@@ -19,7 +19,9 @@ class PerformancePreparation:
             raise ValueError("Shared performance sampling needs execution.capture to declare its image and devices")
         self.request = request
         self.directory = request.execution.output / "performance"
-        settings = replace(request.execution.capture, budget=request.sampling_budget)
+
+        # These captures train time responses. External memory polling perturbs them.
+        settings = replace(request.execution.capture, budget=request.sampling_budget, observe_memory=False)
         self.task = DeviceTask(settings, self.directory / "sampling")
         self.task.recover()
         self.rounds = []
@@ -126,16 +128,26 @@ class PerformancePreparation:
     def approved_training(self, selected: dict, adapter: str, deployment: Deployment) -> set[Path]:
         # Keep prior anchors for required kinds. Other responses stay selected,
         # even when these same captures contain a different measurement scope.
-        sources = {Path(path) for model in selected["models"] for path in model["sources"]}
+        sources = {}
+        for model in selected["models"]:
+            kind = model["operation"], model["implementation"], model["timing_scope"]
+            for path in model["sources"]:
+                sources.setdefault(Path(path), {})[kind] = model["ranges"]
         store = PerformanceData(self.request.database, readonly=True)
         try:
-            selected = set()
-            for source in sources:
+            training = set()
+            for source, ranges in sources.items():
                 capture = store.capture_metadata(source)
                 if capture is None or capture.adapter != adapter:
                     continue
-                if capture.context == ADAPTERS[adapter].context(capture.metadata, asdict(deployment)):
-                    selected.add(Path(capture.identity))
-            return selected
+                if capture.context != ADAPTERS[adapter].context(capture.metadata, asdict(deployment)):
+                    continue
+
+                # Reject incompatible anchors before spending a device run.
+                for kind, recipe in ADAPTERS[adapter].recipes(capture.metadata).items():
+                    if kind in ranges and not required_variables(recipe) <= ranges[kind].keys():
+                        raise ValueError(f"Missing variables for {kind[0]}. Reimport captures into a fresh database.")
+                training.add(Path(capture.identity))
+            return training
         finally:
             store.close()

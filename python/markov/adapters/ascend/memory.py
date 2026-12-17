@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import os
 from pathlib import Path
 import re
+from statistics import median
 import subprocess
 import sys
 import threading
@@ -89,10 +91,11 @@ class _Service:
     def host(self) -> dict:
         pids = self.pids()
         by_process = {}
+        deadline = None
 
-        # Compiler helpers may change while reading a large worker's page table.
-        # Read each PID once and count only the live members at the end of the round.
-        for _ in range(2):
+        # Compiler helpers can arrive in waves. Reconcile newly live PIDs within
+        # this round only, without re-reading the large workers' page tables.
+        while True:
             for pid in pids:
                 if pid in by_process:
                     continue
@@ -100,17 +103,24 @@ class _Service:
                     rollup = Path(f"/proc/{pid}/smaps_rollup").read_text()
                 except (FileNotFoundError, ProcessLookupError):
                     continue
-                by_process[pid] = {
+                fields = {
                     key: int(value) * 1024
                     for key, value in re.findall(
                         r"^(Pss|Pss_Anon|Pss_File|Pss_Shmem|Pss_Dirty):\s+(\d+) kB$", rollup, re.M
                     )
                 }
+                if "Pss" in fields:
+                    by_process[pid] = fields
+
             pids = self.pids()
             if all(pid in by_process for pid in pids):
                 break
-        if any("Pss" not in by_process.get(pid, {}) for pid in pids):
-            raise ValueError("Missing PSS for a live service process")
+            # Walking all TP workers may itself take longer than a period.
+            # Start the bounded helper retry only after that first pass.
+            if deadline is None:
+                deadline = time.monotonic_ns() + SAMPLE_PERIOD_NS
+            elif time.monotonic_ns() >= deadline:
+                raise ValueError("Missing PSS for a live service process")
 
         # Pss_Dirty overlaps the anonymous, file and shared categories.
         totals = {}
@@ -162,6 +172,7 @@ class MemoryObserver:
         host.join()
 
     def _sample(self, source: str) -> None:
+        durations = deque(maxlen=3)
         while not self.stop.is_set():
             start = time.monotonic_ns()
             row = {"source": source, "monotonic_ns": start, "begin_ns": time.time_ns()}
@@ -185,9 +196,11 @@ class MemoryObserver:
                 self.issues.append(str(error))
                 return
 
-            # Back off independently for slow driver queries and large page tables.
+            # Throttle consistently expensive reads. One blocked warmup scan
+            # must not postpone observation of the entire formal workload.
             elapsed = row["duration_ns"] / 1e9
-            self.stop.wait(max(SAMPLE_PERIOD_NS / 1e9 - elapsed, 3 * elapsed))
+            durations.append(elapsed)
+            self.stop.wait(max(SAMPLE_PERIOD_NS / 1e9 - elapsed, 3 * median(durations)))
 
     def finish(self, deadline: float) -> str | None:
         if self.thread.ident is None:

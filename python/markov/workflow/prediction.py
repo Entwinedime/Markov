@@ -5,7 +5,7 @@ import fcntl
 from pathlib import Path
 import time
 
-from markov.artifacts.request import PredictionRequest
+from markov.artifacts.request import PredictionRequest, read_json
 from markov.artifacts.performance import encoded
 from markov.artifacts.workload import Workload
 from markov.artifacts.writing import write_json
@@ -13,7 +13,7 @@ from markov.instrumentation.modeling import ModelingProcess
 from markov.workflow.capture import InferenceCapture
 from markov.workflow.performance import select_models
 from markov.workflow.preparation import PerformancePreparation
-from markov.adapters.inference import capture_adapter
+from markov.adapters.inference import capture_adapter, memory_adapter
 
 
 def predict(request: PredictionRequest) -> dict:
@@ -62,13 +62,14 @@ def _predict(request: PredictionRequest) -> dict:
     deployments = {target.deployment.tensor_parallel: target.deployment for target in request.targets}
     if request.models is not None and len(deployments) > 1:
         raise ValueError("Mixed target deployments require performance.database for independent model selection")
+    allow_sampling = request.models is None and request.sampling_budget is not None
     models = {
         tp: select_models(
             deployment,
             request.models,
             request.database,
             request.execution.output / "performance" / f"tp{tp}",
-            request.sampling_budget is not None,
+            allow_sampling,
         )
         for tp, deployment in deployments.items()
     }
@@ -93,6 +94,7 @@ def _predict(request: PredictionRequest) -> dict:
         "kernel_cache_initial_state": request.execution.kernel_cache_initial_state,
         "node_scale": [asdict(rule) for rule in request.execution.node_scale],
         "record_graph": request.execution.record_graph,
+        "bottlenecks": request.execution.bottlenecks,
     }
     seen = set()
     preparation = None
@@ -112,7 +114,7 @@ def _predict(request: PredictionRequest) -> dict:
                 )
                 entry["targets"].append(cell["name"])
         result["cost_requirements"] = list(requirements.values())
-        if not requirements or request.sampling_budget is None:
+        if not requirements or not allow_sampling:
             break
         missing = tuple(sorted(requirements))
         if missing in seen:
@@ -133,6 +135,18 @@ def _predict(request: PredictionRequest) -> dict:
         if next_models is None:
             break
         models = next_models
+
+    # Observe the executed target once, after any shared preparation has finished.
+    memory_begin = time.monotonic()
+    adapter = memory_adapter(request.deployment.framework)
+    evidence = {tp: read_json(path).get("memory_evidence", []) for tp, path in models.items()}
+    for cell in result["cells"]:
+        if cell["status"] == "resource_infeasible":
+            cell["memory"] = {"status": "unavailable", "issues": [cell["issue"]]}
+        else:
+            cell["memory"] = adapter.estimate_memory(cell, evidence[cell["deployment"]["tensor_parallel"]])
+
+    result["memory_estimation_sec"] = time.monotonic() - memory_begin
     result["preparation"] = {
         "base_status": base["status"],
         "base_sec": capture_sec,

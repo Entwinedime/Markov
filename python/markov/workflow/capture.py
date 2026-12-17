@@ -119,12 +119,15 @@ class InferenceCapture:
 
     def check_reuse(self, artifact: Path, workload: Workload, server: dict) -> None:
         captured = read_json(artifact.parent / "capture_input.json")
+
+        # Distinct host weight paths can resolve to the same container path.
         if (
             captured["deployment"] != asdict(self.request.deployment)
             or captured["server"] != server
+            or captured.get("configuration") != self.request.base.configuration
             or Workload.parse(captured["workload"]) != workload
             or captured.get("semantic", False) != self.semantic
-            or captured.get("observe_memory", False) != self.settings.observe_memory
+            or captured.get("observe_memory", False) != (self.settings is not None and self.settings.observe_memory)
         ):
             raise ValueError("This output belongs to different capture inputs; use a new output or explicit recapture")
         artifact.stat()

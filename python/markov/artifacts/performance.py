@@ -13,7 +13,11 @@ from markov.artifacts.request import Deployment, read_json, reject_unknown, reso
 
 def maintenance_document(path: Path) -> dict:
     raw = read_json(path)
-    reject_unknown(raw, {"database", "deployment", "imports", "training", "models", "output", "responses"}, "performance maintenance")
+    reject_unknown(
+        raw,
+        {"database", "deployment", "imports", "training", "models", "output", "responses"},
+        "performance maintenance",
+    )
     raw["deployment"] = asdict(Deployment.parse(raw["deployment"]))
     directory = path.resolve().parent
     for key in ("database", "models", "output"):
@@ -54,7 +58,9 @@ def encoded(value):
 
 class PerformanceData:
     def __init__(self, path: Path, readonly: bool = False):
-        self.connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) if readonly else sqlite3.connect(path)
+        self.connection = (
+            sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) if readonly else sqlite3.connect(path)
+        )
         self.connection.execute("PRAGMA foreign_keys = ON")
         if readonly:
             return
@@ -99,17 +105,38 @@ class PerformanceData:
         return {
             "captures": self.connection.execute("SELECT count(*) FROM captures").fetchone()[0],
             "measurements": self.connection.execute("SELECT count(*) FROM measurements").fetchone()[0],
+            "memory_observations": self.connection.execute(
+                "SELECT count(*) FROM captures WHERE json_type(metadata, '$.memory') = 'object'"
+            ).fetchone()[0],
             "deployments": [
                 {"deployment": json.loads(deployment), "responses": json.loads(responses)}
                 for deployment, responses in self.connection.execute("SELECT deployment, responses FROM models")
             ],
         }
 
+    def memory_evidence(self, deployment: dict) -> list[dict]:
+        # Memory observations are independent facts, never time responses.
+        rows = self.connection.execute(
+            "SELECT identity, json_extract(metadata, '$.memory') FROM captures "
+            "WHERE json_type(metadata, '$.memory') = 'object' AND json_extract(metadata, '$.deployment') = ? "
+            "ORDER BY identity",
+            (encoded(deployment),),
+        )
+        evidence = []
+        for identity, raw in rows:
+            sample = json.loads(raw)
+            sample["source"] = {"capture": identity, "origin": sample["source"]}
+            evidence.append(sample)
+        return evidence
+
     def selected_models(self, deployment: dict) -> dict | None:
         row = self.connection.execute(
             "SELECT responses FROM models WHERE deployment = ?", (encoded(deployment),)
         ).fetchone()
-        return {"deployment": deployment, "models": json.loads(row[0])} if row is not None else None
+        evidence = self.memory_evidence(deployment)
+        if row is None and not evidence:
+            return None
+        return {"deployment": deployment, "models": json.loads(row[0]) if row else [], "memory_evidence": evidence}
 
     def publish_models(self, deployment: dict, models: list[dict]) -> None:
         # One current offline selection; observations remain separate facts.
@@ -141,7 +168,24 @@ class PerformanceData:
             ).fetchone()
             identity = existing[0] if existing is not None else str(path)
             if existing is not None and existing[1:] != capture:
-                raise ValueError(f"Capture identity conflicts with stored metadata: {identity}")
+                previous = json.loads(existing[3])
+                before = previous.pop("memory", None)
+                after = metadata.get("memory")
+
+                # A maintenance host may acquire or lose access to weight headers.
+                # Keep a resolved layout on reimport, and allow a missing one to be filled.
+                if (
+                    existing[1:3] != capture[:2]
+                    or not before
+                    or not after
+                    or previous != {key: value for key, value in metadata.items() if key != "memory"}
+                    or "unavailable" not in (before["status"], after["status"])
+                ):
+                    raise ValueError(f"Capture identity conflicts with stored metadata: {identity}")
+                if after["status"] != "unavailable":
+                    self.connection.execute(
+                        "UPDATE captures SET metadata = ? WHERE identity = ?", (capture[2], identity)
+                    )
             location = self.connection.execute(
                 "SELECT capture FROM capture_locations WHERE path = ?", (str(path),)
             ).fetchone()

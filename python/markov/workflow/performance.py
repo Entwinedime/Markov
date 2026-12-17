@@ -12,6 +12,7 @@ from statistics import median
 from markov.artifacts.performance import PerformanceData, encoded, maintenance_document
 from markov.artifacts.request import Deployment, read_json, reject_unknown, required_text
 from markov.artifacts.writing import write_json
+from markov.adapters.inference import memory_adapter
 from markov.adapters.sglang import (
     cache_control_measurements,
     cache_measurements,
@@ -150,7 +151,7 @@ def nonnegative_affine(points: Points, features: str | list[str] | None) -> dict
     }
 
 
-def _evaluate_response(response: dict, features: dict[str, float]) -> float:
+def evaluate_response(response: dict, features: dict[str, float]) -> float:
     value = response["intercept_ns"] + sum(
         coefficient * features[name] for name, coefficient in response["coefficients_ns"].items()
     )
@@ -163,7 +164,7 @@ def _evaluate_response(response: dict, features: dict[str, float]) -> float:
 def _hinged_response(points: Points, features: list[str], coordinate: str) -> dict:
     """Fit one continuous knee, using measured-coordinate partitions only."""
     response = nonnegative_affine(points, features)
-    best_error = sum((duration - _evaluate_response(response, work)) ** 2 for work, duration in points)
+    best_error = sum((duration - evaluate_response(response, work)) ** 2 for work, duration in points)
     coordinates = sorted({work[coordinate] for work, _ in points})
     others = [name for name in features if name != coordinate]
 
@@ -193,7 +194,7 @@ def _hinged_response(points: Points, features: list[str], coordinate: str) -> di
             "coefficients_ns": {name: fitted["coefficients_ns"][name] for name in others},
             "hinge": {"feature": coordinate, "knot": knot, "coefficient_ns": slope},
         }
-        error = sum((duration - _evaluate_response(candidate, work)) ** 2 for work, duration in points)
+        error = sum((duration - evaluate_response(candidate, work)) ** 2 for work, duration in points)
         if error < best_error:
             best_error, response = error, candidate
     return response
@@ -218,10 +219,16 @@ def _fit_response(points: Points, recipe: dict) -> dict:
     for name in initialization:
         cold = [(work, duration) for work, duration in points if work[name]]
         if cold:
-            numerator = sum(work[name] * (duration - _evaluate_response(response, work)) for work, duration in cold)
+            numerator = sum(work[name] * (duration - evaluate_response(response, work)) for work, duration in cold)
             denominator = sum(work[name] ** 2 for work, _ in cold)
             response["coefficients_ns"][name] = max(0.0, numerator / denominator)
     return response
+
+
+def required_variables(recipe: dict) -> set[str]:
+    feature = recipe["feature"]
+    predictors = set(feature if isinstance(feature, list) else [feature]) - {None}
+    return predictors.union(recipe.get("coverage_features", []))
 
 
 def train_response(kind: tuple[str, str, str], recipe: dict, samples: Points, sources: list[str]) -> dict:
@@ -231,14 +238,11 @@ def train_response(kind: tuple[str, str, str], recipe: dict, samples: Points, so
     if not points:
         raise ValueError(f"No non-warmup samples for {kind[0]}")
     names = set(points[0][0])
-    if any(set(features) != names for features, _ in points):
-        raise ValueError(f"Inconsistent work variables for {kind[0]}")
-    feature, curve = recipe["feature"], recipe.get("curve")
-    predictors = set(feature if isinstance(feature, list) else [feature]) - {None}
-    coverage = set(recipe.get("coverage_features", []))
-    if not coverage <= names:
-        raise ValueError(f"Unknown coverage coordinates for {kind[0]}")
-    for name in names - predictors - {curve} - coverage:
+    variables = required_variables(recipe)
+    if not variables <= names or any(set(features) != names for features, _ in points):
+        raise ValueError(f"Missing or inconsistent variables for {kind[0]}. Reimport captures into a fresh database.")
+    curve = recipe.get("curve")
+    for name in names - variables - {curve}:
         if len({features[name] for features, _ in points}) != 1:
             raise ValueError(f"Response needs a different model form for varying {name}: {kind[0]}")
 
@@ -262,6 +266,31 @@ def train_response(kind: tuple[str, str, str], recipe: dict, samples: Points, so
         "limitations": recipe["limitations"],
         "response": response,
     }
+
+
+def _import_capture(store: PerformanceData, item: dict, deployment: dict) -> dict:
+    adapter = ADAPTERS[item["adapter"]]
+    source = Path(item["capture"])
+    metadata = adapter.metadata(source)
+    context = adapter.context(metadata, deployment)
+
+    # Several timing adapters consume the same region artifact. Only its
+    # capture input records whether external memory polling affected it.
+    if metadata.get("kind") in ("independent_kt_measurements", "independent_region_measurements"):
+        capture = read_json(source.parent / "capture_input.json")
+        if not capture.get("calibration") or capture.get("semantic") or capture.get("profiling"):
+            raise ValueError(f"Region import requires an independent calibration: {source}")
+
+        if capture.get("observe_memory"):
+            from markov.adapters.ascend.memory_calibration import memory_facts
+
+            if adapter not in (kt_measurements, region_measurements):
+                raise ValueError(f"Import memory observations through the framework's region adapter: {source}")
+            layout = memory_adapter(deployment["framework"]).memory_layout
+            metadata["memory"] = memory_facts(source.parent, layout)
+            return store.import_capture(source, item["adapter"], context, metadata, ())
+
+    return store.import_capture(source, item["adapter"], context, metadata, adapter.measurements(source, metadata))
 
 
 def maintain_performance(path: Path, *, extend_coverage: bool = False) -> dict:
@@ -293,7 +322,6 @@ def maintain_performance(path: Path, *, extend_coverage: bool = False) -> dict:
         raise ValueError("Model output must be separate from the database, request and captured source directories")
     database.parent.mkdir(parents=True, exist_ok=True)
     store = PerformanceData(database)
-    imported = []
     try:
         selected = (
             read_json(Path(raw["models"]))
@@ -303,19 +331,8 @@ def maintain_performance(path: Path, *, extend_coverage: bool = False) -> dict:
         if selected["deployment"] != deployment:
             raise ValueError("Selected models belong to a different deployment")
 
-        for item in raw.get("imports", []):
-            adapter = ADAPTERS[item["adapter"]]
-            source = Path(item["capture"])
-            metadata = adapter.metadata(source)
-            imported.append(
-                store.import_capture(
-                    source,
-                    item["adapter"],
-                    adapter.context(metadata, deployment),
-                    metadata,
-                    adapter.measurements(source, metadata),
-                )
-            )
+        imported = [_import_capture(store, item, deployment) for item in raw["imports"]]
+        memory = store.memory_evidence(deployment)
 
         grouped, recipes, sources = {}, {}, {}
         conditions = {}
@@ -327,6 +344,10 @@ def maintain_performance(path: Path, *, extend_coverage: bool = False) -> dict:
                 raise ValueError("A physical training capture can only be selected once")
             identities.add(capture.identity)
             adapter_name, current, metadata = capture.adapter, capture.context, capture.metadata
+            if "memory" in metadata:
+                raise ValueError(
+                    f"Memory observation affects timing. Select a clean calibration for training: {source}"
+                )
             if current != ADAPTERS[adapter_name].context(metadata, deployment):
                 raise ValueError(f"Training capture belongs to different measurement conditions: {source}")
             recipes.update(
@@ -351,7 +372,7 @@ def maintain_performance(path: Path, *, extend_coverage: bool = False) -> dict:
             for model in selected["models"]:
                 kind = tuple(model[key] for key in ("operation", "implementation", "timing_scope"))
                 if any(
-                    value < model["ranges"][name][0] or value > model["ranges"][name][1]
+                    name not in model["ranges"] or not model["ranges"][name][0] <= value <= model["ranges"][name][1]
                     for features, _ in grouped.get(kind, [])
                     for name, value in features.items()
                 ):
@@ -374,7 +395,7 @@ def maintain_performance(path: Path, *, extend_coverage: bool = False) -> dict:
             by_kind[tuple(model[key] for key in ("operation", "implementation", "timing_scope"))] = model
         if output is not None:
             output.parent.mkdir(parents=True, exist_ok=True)
-            write_json(output, {"deployment": deployment, "models": list(by_kind.values())})
+            write_json(output, {"deployment": deployment, "models": list(by_kind.values()), "memory_evidence": memory})
             store.publish_models(deployment, list(by_kind.values()))
     finally:
         store.close()
@@ -389,6 +410,7 @@ def maintain_performance(path: Path, *, extend_coverage: bool = False) -> dict:
             {key: model[key] for key in ("operation", "implementation", "timing_scope")} for model in trained
         ],
         "selected_models": len(by_kind),
+        "memory_observations": [{key: sample.get(key) for key in ("status", "source", "issues")} for sample in memory],
         "models": str(output) if output else None,
         "qualification": "Offline fit from explicitly selected independent captures; not held-out or E2E accuracy evidence",
     }

@@ -105,8 +105,12 @@ class Target:
             raise ValueError("target.configuration must be a JSON object")
 
         deployment = Deployment.parse({**asdict(source), **raw.get("deployment", {})})
-        if any(getattr(deployment, name) != getattr(source, name) for name in asdict(source) if name != "tensor_parallel"):
-            raise ValueError("Targets currently change tensor_parallel within the same model, dtype, framework and platform")
+        if any(
+            getattr(deployment, name) != getattr(source, name) for name in asdict(source) if name != "tensor_parallel"
+        ):
+            raise ValueError(
+                "Targets currently change tensor_parallel within the same model, dtype, framework and platform"
+            )
         return cls(required_text(raw["name"], "target.name"), raw["configuration"], deployment)
 
 
@@ -132,6 +136,7 @@ class Execution:
     kernel_cache_initial_state: str | None = None
     node_scale: tuple[ScalingRule, ...] = ()
     record_graph: bool = False
+    bottlenecks: bool = True
 
     @classmethod
     def parse(cls, raw: dict[str, Any], directory: Path) -> Execution:
@@ -146,6 +151,7 @@ class Execution:
                 "kernel_cache_initial_state",
                 "node_scale",
                 "record_graph",
+                "bottlenecks",
             },
             "execution",
         )
@@ -158,6 +164,9 @@ class Execution:
         record_graph = raw.get("record_graph", False)
         if type(record_graph) is not bool:
             raise ValueError("execution.record_graph must be a boolean")
+        bottlenecks = raw.get("bottlenecks", True)
+        if type(bottlenecks) is not bool:
+            raise ValueError("execution.bottlenecks must be a boolean")
 
         return cls(
             resolve_path(directory, raw["output"]),
@@ -166,6 +175,7 @@ class Execution:
             initial,
             tuple(ScalingRule.parse(rule) for rule in raw.get("node_scale", [])),
             record_graph,
+            bottlenecks,
         )
 
 
@@ -224,7 +234,9 @@ class PredictionRequest:
             execution["capture"]["devices"] = list(self.execution.capture.devices)
         return {
             "deployment": asdict(self.deployment),
-            "base": {"manifest": str(self.base.manifest)} if self.base.manifest else {"configuration": self.base.configuration},
+            "base": {"manifest": str(self.base.manifest)}
+            if self.base.manifest
+            else {"configuration": self.base.configuration},
             "workload": str(self.workload),
             "targets": [asdict(target) for target in self.targets],
             "performance": {
