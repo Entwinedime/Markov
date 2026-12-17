@@ -16,6 +16,7 @@ from markov.artifacts.performance import encoded
 from markov.artifacts.request import read_json
 from markov.artifacts.writing import write_json
 from markov.adapters.ascend.capture import AscendDevices
+from markov.adapters.ascend.memory import MemoryObserver
 from markov.instrumentation.containers import container_state
 
 
@@ -66,8 +67,14 @@ class DeviceTask:
         self.directory.mkdir(parents=True, exist_ok=True)
         write_json(self.state_path, self.state)
 
+    def capture_input(self, command: DeviceCommand) -> dict:
+        payload = dict(command.payload)
+        if self.settings.observe_memory and command.usage_file == "workload_report.json":
+            payload["observe_memory"] = True
+        return payload
+
     def completed_capture(self, command: DeviceCommand, approved: set[Path] | None = None) -> Path | None:
-        wanted = encoded(command.payload)
+        wanted = encoded(self.capture_input(command))
         artifacts = [
             Path(attempt["output"]) / attempt["artifact"]
             for attempt in self.state["attempts"]
@@ -134,6 +141,10 @@ class DeviceTask:
     def finish(self, attempt: dict, code: int | None, wall_sec: float) -> dict:
         output = Path(attempt["output"])
         attempt.update(exit_code=code, wall_sec=wall_sec)
+        memory = output / "memory_observation.json"
+        if attempt.get("observe_memory") and not memory.is_file():
+            attempt.setdefault("memory_issue", "External observer stopped before its report was saved")
+
         usage = output / attempt["usage_file"] if attempt["usage_file"] is not None else None
         rows = read_json(usage)["requests"] if usage is not None and usage.exists() else []
         rows = [row for row in rows if row["kind"] == "request"]
@@ -164,6 +175,11 @@ class DeviceTask:
             "capture_state": str(self.state_path),
             "log": str(output / "run.log"),
         }
+        if attempt.get("observe_memory"):
+            result["memory_observation"] = str(memory) if memory.is_file() else None
+            if "memory_issue" in attempt:
+                result["memory_issue"] = attempt["memory_issue"]
+
         if attempt["status"] == "resource_infeasible":
             result.update(issue=document["issue"], resource_report=str(artifact))
         elif "issue" in attempt:
@@ -191,6 +207,7 @@ class DeviceTask:
             try:
                 self.state["waiting_for"] = "capture_slot"
                 write_json(self.state_path, self.state)
+
                 # The inherited open description keeps the acquired lock here;
                 # blocking waiters wake on release instead of missing short gaps.
                 waiter = subprocess.Popen(
@@ -231,7 +248,7 @@ class DeviceTask:
             output = self.directory / "captures" / str(len(self.state["attempts"]) + 1)
             output.mkdir(parents=True, exist_ok=False)
             (output / "device_before.txt").write_text(devices, encoding="utf-8")
-            payload = dict(command.payload)
+            payload = self.capture_input(command)
             if command.usage_file is not None:
                 payload["budget"] = remaining
             write_json(output / "capture_input.json", payload)
@@ -249,6 +266,11 @@ class DeviceTask:
                 "result_key": command.result_key,
                 "required_measurement_ports": command.required_measurement_ports,
             }
+            observer = None
+            if payload.get("observe_memory"):
+                attempt["observe_memory"] = True
+                observer = MemoryObserver(output, self.runtime)
+
             self.state["attempts"].append(attempt)
             write_json(self.state_path, self.state)
             begin = time.monotonic()
@@ -257,6 +279,9 @@ class DeviceTask:
                 try:
                     args = self.arguments(command, output, remaining["wall_sec"])
                     write_json(output / "invocation.json", args)
+                    if observer is not None:
+                        observer.start()
+
                     process = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
                     while process.poll() is None:
                         if (
@@ -283,10 +308,15 @@ class DeviceTask:
                         except subprocess.TimeoutExpired:
                             process.kill()
                             process.wait(timeout=20)
-                    result = self.finish(
-                        attempt, process.returncode if process is not None else None, time.monotonic() - begin
-                    )
-                    self.remove_container(output)
+                    try:
+                        if observer is not None and (issue := observer.finish(deadline)):
+                            attempt["memory_issue"] = issue
+
+                        result = self.finish(
+                            attempt, process.returncode if process is not None else None, time.monotonic() - begin
+                        )
+                    finally:
+                        self.remove_container(output)
             return result
 
     def arguments(self, command: DeviceCommand, output: Path, wall_sec: int) -> list[str]:

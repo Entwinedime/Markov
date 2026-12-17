@@ -168,7 +168,9 @@ class Capture(SerialHttpClient):
 
             # Native pools select the first local physical cores, one PU each.
             if len(cores) < threads // pools or not set(cores[: threads // pools]) <= allowed:
-                issue = f"KT NUMA pool {pool} cannot bind {threads // pools} local physical cores in the container CPU set"
+                issue = (
+                    f"KT NUMA pool {pool} cannot bind {threads // pools} local physical cores in the container CPU set"
+                )
                 break
         if issue is not None:
             artifact = (
@@ -178,7 +180,10 @@ class Capture(SerialHttpClient):
                 if self.plan["calibration"]
                 else "normal_observation.json"
             )
-            write_json(self.directory / artifact, {"status": "resource_infeasible", "resource_envelope": resources, "issue": issue})
+            write_json(
+                self.directory / artifact,
+                {"status": "resource_infeasible", "resource_envelope": resources, "issue": issue},
+            )
             return
 
         for layer in range(model["num_hidden_layers"]):
@@ -214,7 +219,7 @@ class Capture(SerialHttpClient):
         )
         origin = capture_origin(self.directory) if self.plan["calibration"] else None
         begin = time.monotonic()
-        with inference_server(command, self.directory / "server.log", self):
+        with inference_server(command, self, self.plan):
             startup_sec = time.monotonic() - begin
             for index, row in enumerate(requests):
                 self.request(index, row)

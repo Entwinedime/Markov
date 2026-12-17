@@ -111,13 +111,48 @@ class SerialHttpClient:
     def milliseconds(ns: int) -> str:
         return f"{ns // 1_000_000}.{ns % 1_000_000:06d}"
 
+    def record_memory_layout(self) -> None:
+        """Read resolved pool sizes after the last independent calibration response."""
+        path = self.directory / "memory_runtime.json"
+        try:
+            payload, _, _ = self.http("/server_info")
+            info = json.loads(payload)
+            if not isinstance(info, dict) or not isinstance(info.get("internal_states", []), list):
+                raise ValueError("Missing server memory layout")
+        except (OSError, ValueError) as error:
+            write_json(path, {"status": "unavailable", "issue": str(error)})
+            return
+
+        fields = (
+            "version",
+            "max_total_num_tokens",
+            "kv_cache_dtype",
+            "page_size",
+            "mem_fraction_static",
+            "swa_full_tokens_ratio",
+        )
+        layout = {key: info[key] for key in fields if key in info}
+        layout["internal_states"] = [
+            {"memory_usage": state.get("memory_usage")}
+            for state in info.get("internal_states", [])
+            if isinstance(state, dict)
+        ]
+        write_json(path, layout)
+
 
 @contextmanager
-def inference_server(command: list[str], log_path: Path, client: SerialHttpClient) -> Iterator[bytes]:
+def inference_server(command: list[str], client: SerialHttpClient, plan: dict) -> Iterator[bytes]:
     """Own the server process group through readiness, work and bounded shutdown."""
-    with log_path.open("w", encoding="utf-8") as log:
+    with (client.directory / "server.log").open("w", encoding="utf-8") as log:
+        observe = plan.get("observe_memory", False)
+        lifecycle = client.directory / "memory_server.json"
+        launched = time.time_ns()
         server = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        timing = {"pid": server.pid, "launched_ns": launched}
         try:
+            if observe:
+                write_json(lifecycle, timing)
+
             while True:
                 if server.poll() is not None:
                     raise RuntimeError(f"Inference server exited with {server.returncode}; see server.log")
@@ -127,8 +162,15 @@ def inference_server(command: list[str], log_path: Path, client: SerialHttpClien
                 except (urllib.error.URLError, TimeoutError):
                     time.sleep(min(0.5, client.remaining_sec()))
 
+            if observe:
+                timing["ready_ns"] = time.time_ns()
+                write_json(lifecycle, timing)
             yield payload
+
+            if observe and plan["calibration"]:
+                client.record_memory_layout()
         finally:
+            stopping = time.time_ns()
             if server.poll() is None:
                 server.terminate()
                 try:
@@ -136,3 +178,5 @@ def inference_server(command: list[str], log_path: Path, client: SerialHttpClien
                 except subprocess.TimeoutExpired:
                     os.killpg(server.pid, signal.SIGKILL)
                     server.wait(timeout=15)
+            if observe:
+                write_json(lifecycle, {**timing, "stopping_ns": stopping, "stopped_ns": time.time_ns()})

@@ -72,6 +72,8 @@ capture 用 base.configuration、实际推理镜像、设备与累计预算采�
 calibrate 用另一个小型 workload 记录语义区域，不开 profiler 或 snapshot；maintain 显式导入、选择训练并发布库中的现行模型。
 predict 从数据库导出本组的只读选择，用户无需手拼模型文件；未选中的历史记录不会自动参加训练。
 正常对照单独运行 measure，关闭 profiler 与 Markov 探针；它只用于独立评价，不用于预测或训练。
+如需核对服务实际占用，可在测量请求里设置 `execution.capture.observe_memory=true`。
+同一正式窗口的主机进程组和每张卡的峰值见 [外部观测说明](docs/design/user_contract.md#推理服务内存观测)。默认关闭。
 批量研究例子在 [HiCache 矩阵](examples/hicache_matrix/README.md)：声明原始 60 和完整 186 cross，复用正式接口，失败与缺成本保留。
 这些数字是实验布局，当前实际完成范围以运行结果为准。
 有限候选可用 `scripts/markov.sh search --request /path/to/search.json`，在完整预测上按资源配额和声明报价选择。

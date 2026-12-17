@@ -247,7 +247,7 @@ class Capture(SerialHttpClient):
         profiling = False
         with ExitStack() as stack:
             gate = stack.enter_context(control.open("r+b", buffering=0)) if profiling_requested else None
-            with inference_server(command, self.directory / "server.log", self):
+            with inference_server(command, self, self.plan):
                 try:
                     if rates := self.plan["server"].get("hicache_transfer_bandwidth"):
                         participants = self.plan["deployment"]["tensor_parallel"]

@@ -271,6 +271,23 @@ KT 的 calibrate 观察完整串行前向及逐层路由，以 ktransformers_reg
 校准仍需显式累计运行及存储预算，不能将额外性能采样转记到 base 或评价。
 显式 calibrate 由维护者选择独立 workload 和训练来源；普通 predict 可按整组需求自动构造、采集并维护上述有限工作。
 
+### 推理服务内存观测
+
+在 `execution.capture` 中设置 `"observe_memory": true`，再运行 `measure`。宿主按容器内的服务进程号定位主进程、各 rank 和子进程，排除客户端和采样器。开关默认关闭，改变开关后请用新的输出目录或显式重新采集。`calibrate` 也可开启观测，供维护者获取独立的内存依据。`measure` 的正常结果始终只供评价。
+
+在返回的 `memory_observation` 路径下查看 `formal.host.peak_bytes` 和 `formal.devices`，按 `device`、`physical_device` 对照逻辑卡和物理卡。`max_device_peak_bytes` 是最忙的一张卡，`concurrent_device_peak_bytes` 取同轮各卡总量的峰值。时间从首个正式请求发出算到最后一个正式响应收齐。启动、预热、响应后的观察另列，过短的阶段可能没有完整采样。
+
+- 主机取每轮 `smaps_rollup` 的 PSS 之和再求峰值。每个进程按共享比例计入，容器计费量和文件缓存单列。
+- 每张卡优先使用 `npu-smi` 中能归属到服务进程的用量。独占卡缺进程用量时才使用 HBM 总量减启动前占用。同一窗口按一种口径统计。驱动可能在进程退出后继续释放显存，读取空闲背景时等待连续两轮空闲且读数相差不超过驱动显示的 1 MiB。
+- `memory_samples.jsonl` 保留采样起止、时钟和进程。跨阶段的读数不计入任一阶段。峰值是观测下界，间隔、丢样、降采样损失和退出后的背景变化用于判断能否分辨小差异。`partial` 或 `unavailable` 需查看具体域的原因。启动前空闲量、部署预算和仿真进程 RSS 都不能填补缺失的运行观测。
+
+需要同时报告时间精度时，先检查开启观测的扰动。若开关均值差超过关闭时的重复差，或存在可疑漂移，用同一份输入分别测干净 HTTP 和内存。此时用于迁移时间的 base 和用于拟合时间的校准也应关闭观测，另用开启观测的独立校准获取内存依据。
+按关、开、开、关顺序将 `measure` 返回的四个 `observation` 路径传给[对照示例](../../examples/serving/observer.py)即可复核，不会再启动服务。
+
+```bash
+PYTHONPATH=python python3 examples/serving/observer.py "$off1" "$on1" "$on2" "$off2"
+```
+
 ### SGLang 输入分支观察
 
 已有兼容的 SGLang 推理环境可安装输入探针；SGLANG_RUNTIME_IMAGE 指向该环境，不是纯 modeling 镜像：
@@ -279,6 +296,8 @@ KT 的 calibrate 观察完整串行前向及逐层路由，以 ktransformers_reg
 docker build --build-arg SGLANG_RUNTIME_IMAGE="$SGLANG_RUNTIME_IMAGE" \
   -t markov-sglang:ubuntu22.04 -f docker/sglang/Dockerfile .
 ```
+
+昇腾环境还需核实原生算子。使用带批次确定性计算的 SGLang 时，镜像需有匹配芯片与 CANN 的 `batch_invariant` 算子包和对应的 `batch_invariant_ops` PyTorch 扩展。仅完成权重加载不能确认首次前向可用。
 
 在推理进程中设置 MARKOV_INPUT_FACTS，指向预先创建的本次输出目录。框架通过自身插件入口安装观察，
 各 worker 输出 input_facts_<pid>.jsonl；未设置时不开启，也不因加载 Markov 插件导入推理框架。

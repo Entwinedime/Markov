@@ -124,6 +124,7 @@ class InferenceCapture:
             or captured["server"] != server
             or Workload.parse(captured["workload"]) != workload
             or captured.get("semantic", False) != self.semantic
+            or captured.get("observe_memory", False) != self.settings.observe_memory
         ):
             raise ValueError("This output belongs to different capture inputs; use a new output or explicit recapture")
         artifact.stat()
