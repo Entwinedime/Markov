@@ -1,6 +1,6 @@
 # Markov
 
-Markov 用一份 base trace 解释执行依据，根据 target 配置生成工作与依赖，再绑定成本预测完整 HTTP 耗时。
+Markov 用一份 base trace 解释执行依据，根据 target 配置生成工作与依赖，再绑定成本预测完整 HTTP 耗时。每个目标还可以查看服务内存峰值和影响最后一个响应的工作。
 独立性能数据由另一条共享流程维护；预测不读取 target 实测。
 
 ```text
@@ -46,6 +46,8 @@ scripts/markov.sh predict --request /path/to/request.json
 请求提供 deployment、workload、base、targets、performance.database（或显式 performance.models），以及 execution.output 和
 execution.kernel_cache_initial_state（empty 或 prepared）。结果在 output/prediction/report.json，
 包含完整正式 HTTP、逐请求耗时、后台完成、缺口、成本来源、近似、图规模和运行开销。
+打开输出目录里的 `prediction/report.json`，或在面板选择一个配置。`formal_http_sec` 是整批正式请求的预计秒数。`memory` 按主机和逻辑卡列出服务峰值，`bottlenecks` 列出关键路径上耗时最多的阶段、最长一段及其前驱。面板与导出都保留缺项和外推说明。没有独立内存依据时仍可看时间。诊断开关及复核方法见[单个目标报告](docs/design/user_contract.md#单个配置的时间内存与关键路径)。
+
 同次 predict 只解释一次 source；每个 target 独立维护缓存和执行状态。重跑命令可复用采集，但仍要重新解释来源，不等于跨任务常驻缓存。
 SGLang 普通预测解释语义 probe 与客户端记录；示例声明 execution.capture.detail="semantic"，只采这些记录；省略 detail 时使用 diagnostic，另保留 profiler/native-hook 用于原始图诊断。
 语义采集没有完整源图回放资格；两种模式的实际精度与开销分别验证。可选 capture.cpu_set 固定采集进程的 CPU 放置。
@@ -72,7 +74,8 @@ capture 用 base.configuration、实际推理镜像、设备与累计预算采�
 calibrate 用另一个小型 workload 记录语义区域，不开 profiler 或 snapshot；maintain 显式导入、选择训练并发布库中的现行模型。
 predict 从数据库导出本组的只读选择，用户无需手拼模型文件；未选中的历史记录不会自动参加训练。
 正常对照单独运行 measure，关闭 profiler 与 Markov 探针；它只用于独立评价，不用于预测或训练。
-如需核对服务实际占用，可在测量请求里设置 `execution.capture.observe_memory=true`。
+要准备峰值预测，另取小型独立请求，设置 `execution.capture.observe_memory=true` 后运行 `calibrate`，通过 `maintain` 只导入观测。计时校准保持关闭。详细步骤见[准备内存依据](docs/design/user_contract.md#为预测准备内存依据)。
+核对实际占用时在 `measure` 请求里打开同一开关，用新目录单独采集。正常计时使用关闭开关的测量。
 同一正式窗口的主机进程组和每张卡的峰值见 [外部观测说明](docs/design/user_contract.md#推理服务内存观测)。默认关闭。
 批量研究例子在 [HiCache 矩阵](examples/hicache_matrix/README.md)：声明原始 60 和完整 186 cross，复用正式接口，失败与缺成本保留。
 这些数字是实验布局，当前实际完成范围以运行结果为准。
@@ -103,7 +106,7 @@ MARKOV_MODELING_MEMORY=8g scripts/run.sh modeling -- \
 独立目标诊断用 `scripts/markov.sh evaluate --request configs/target_evaluation.json`，需要已记录的预测图和另采的 target manifest。
 SGLang target 采集加 `--record-regions`；评价器单独编译，不进入预测/训练流程。
 报告列出真实成本替换范围、未对应工作和可观察的 CPU 顺序；带 profiler 的回放不能代替正常精度。
-HiCache 只属于 SGLang。KTransformers 的 DeepSeek-V4-Flash 部署使用 SGLang 服务与 KT-Kernel CPU 专家；正式入口通过 framework=ktransformers 选择适配器，共用设备任务、性能库及执行器。输入示例为 [ktransformers_prediction.json](configs/ktransformers_prediction.json)，先修改模型、GGUF、设备和资源。当前语义预测限定单 NPU eager、无调度重叠、无 radix 复用及固定输出；CPU／池／专家变化使用共享独立完整前向响应，目标沿用 base 路由。30 个开发跨配置预测 WAPE 为 5.04%、最大误差 12.79%，三格仍 ≥10%；四个开发同配置最大 7.06%。这些是既有正常参考上的修正核对，不是本轮新请求终验。实际路由可能漂移，内存预留也不保证目标峰值；原生 NPU graph 尚未覆盖。保存的预测路径可静态回放，语义来源不具备详细原始图回放资格；没有完整前向结束边界的旧 KT 来源需要用当前探针重新采集。
+HiCache 只属于 SGLang。KTransformers 的 DeepSeek-V4-Flash 部署使用 SGLang 服务与 KT-Kernel CPU 专家；正式入口通过 framework=ktransformers 选择适配器，共用设备任务、性能库及执行器。输入示例为 [ktransformers_prediction.json](configs/ktransformers_prediction.json)，先修改模型、GGUF、设备和资源。当前语义预测限定单 NPU eager、无调度重叠、无 radix 复用及固定输出；CPU／池／专家变化使用共享独立完整前向响应，目标沿用 base 路由。实际路由可能漂移，内存预留也不保证目标峰值；原生 NPU graph 尚未覆盖。保存的预测路径可静态回放，语义来源不具备详细原始图回放资格；没有完整前向结束边界的旧 KT 来源需要用当前探针重新采集。
 
 新 KT base 会自动记录逐 NUMA 绑核需要的物理核与允许 CPU，目标必须满足原生本地放置规则，不能只看线程总数。不可行点保留原因并从推荐排除。旧来源缺拓扑时仍可条件预测，但不能据此认证新资源放置；可用原来的 base.configuration 请求重新 capture，并使用返回的新 manifest。显式 base.manifest 始终指向所指定的那份来源。
 

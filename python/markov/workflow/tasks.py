@@ -20,7 +20,7 @@ from markov.workflow.search import SearchPolicy
 
 
 ACTIONS = {"predict", "search", "maintain"}
-FINISHED = {"completed", "incomplete", "failed", "stopped", "interrupted"}
+FINISHED = {"completed", "incomplete", "resource_infeasible", "failed", "stopped", "interrupted"}
 
 
 def result_summary(result: dict) -> dict:
@@ -33,6 +33,31 @@ def result_summary(result: dict) -> dict:
             for cell in result["cells"]
         ],
     }
+
+
+def workflow_detail(request: dict) -> dict:
+    output = Path(request["execution"]["output"])
+    row = {"progress": {}, "budgets": []}
+    progress = output / "workflow_state.json"
+    if progress.exists():
+        row["progress"] = read_json(progress)
+    for label, relative, limit in (
+        ("base", "base", request["execution"].get("capture", {}).get("budget")),
+        (
+            "performance",
+            "performance/sampling",
+            request.get("performance", {}).get("sampling_budget"),
+        ),
+    ):
+        state = output / relative / "capture_state.json"
+        if state.exists():
+            row["budgets"].append({"kind": label, "limit": limit, "state": read_json(state)})
+    log = output / "prediction/run.log"
+    if log.exists():
+        with log.open("rb") as stream:
+            stream.seek(max(0, log.stat().st_size - 8192))
+            row["runtime_log"] = stream.read().decode(errors="replace")
+    return row
 
 
 def process_identity(pid: int) -> str | None:
@@ -66,9 +91,7 @@ class Tasks:
     def state(self, identity: str) -> dict:
         path = self.path(identity) / "task.json"
         row = read_json(path)
-        row["alive"] = row.get("pid") is not None and process_identity(row["pid"]) == row.get(
-            "process_identity"
-        )
+        row["alive"] = row.get("pid") is not None and process_identity(row["pid"]) == row.get("process_identity")
         if not row["alive"] and row["status"] not in FINISHED:
             row["status"] = "interrupted"
         if row["alive"] and (path.parent / "stop.requested").exists():
@@ -105,9 +128,7 @@ class Tasks:
             directory.mkdir()
             write_json(directory / "request.json", request)
             if action == "search":
-                write_json(
-                    directory / "search.json", {**policy, "prediction": str(directory / "request.json")}
-                )
+                write_json(directory / "search.json", {**policy, "prediction": str(directory / "request.json")})
             write_json(
                 directory / "task.json",
                 {
@@ -134,6 +155,7 @@ class Tasks:
         directory = self.path(identity)
         with task_lock(directory / "run.lock"):
             (directory / "stop.requested").unlink(missing_ok=True)
+            (directory / "progress.json").unlink(missing_ok=True)
             row = read_json(directory / "task.json")
             with (directory / "worker.log").open("a") as log:
                 process = subprocess.Popen(
@@ -183,29 +205,12 @@ class Tasks:
         row["document"] = request
         if row["action"] == "search":
             row["policy"] = read_json(directory / "search.json")
-        output = Path(request["execution"]["output"]) if row["action"] != "maintain" else None
-        row["progress"] = {}
-        row["budgets"] = []
-        if output is not None:
-            progress = output / "workflow_state.json"
-            if progress.exists():
-                row["progress"] = read_json(progress)
-            for label, relative, limit in (
-                ("base", "base", request["execution"].get("capture", {}).get("budget")),
-                (
-                    "performance",
-                    "performance/sampling",
-                    request.get("performance", {}).get("sampling_budget"),
-                ),
-            ):
-                state = output / relative / "capture_state.json"
-                if state.exists():
-                    row["budgets"].append({"kind": label, "limit": limit, "state": read_json(state)})
-            log = output / "prediction/run.log"
-            if log.exists():
-                with log.open("rb") as stream:
-                    stream.seek(max(0, log.stat().st_size - 8192))
-                    row["runtime_log"] = stream.read().decode(errors="replace")
+        row.update(progress={}, budgets=[])
+        if row["action"] != "maintain":
+            if row["alive"]:
+                row.update(workflow_detail(request))
+            elif (directory / "progress.json").exists():
+                row.update(read_json(directory / "progress.json"))
         log = directory / "worker.log"
         if log.exists():
             with log.open("rb") as stream:
@@ -236,12 +241,24 @@ def run_task(directory: Path, identity: str) -> None:
                 from markov.workflow.performance import maintain_performance
 
                 result = maintain_performance(Path(row["request"]))
-            path = Path(result["report"]) if "report" in result else output / "result.json"
-            if "report" not in result:
+
+            # A later task may reuse the same workflow output. Its atomic
+            # replacement must not change the downloadable report of this run.
+            path = output / "result.json"
+            path.unlink(missing_ok=True)
+            if "report" in result:
+                try:
+                    os.link(result["report"], path)
+                except OSError:
+                    # Export from memory when task and workflow are on different filesystems.
+                    write_json(path, result)
+            else:
                 write_json(path, result)
             summary = output / "result_summary.json" if "cells" in result else path
             if summary != path:
                 write_json(summary, result_summary(result))
+            if row["action"] != "maintain":
+                write_json(output / "progress.json", workflow_detail(read_json(output / "request.json")))
             row.update(status=result["status"], result=str(path), summary=str(summary))
         except KeyboardInterrupt:
             row["status"] = "stopped"

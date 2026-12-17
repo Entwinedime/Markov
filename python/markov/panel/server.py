@@ -26,6 +26,70 @@ ASSETS = Path(__file__).resolve().parent
 ROOT = ASSETS.parents[2]
 
 
+def result_csv(rows: list[dict]) -> bytes:
+    """The JSON export retains the complete trace and per-request evidence."""
+    fields = (
+        "name",
+        "status",
+        "issue",
+        "framework",
+        "tensor_parallel",
+        "cpu_threads",
+        "numa_pools",
+        "resident_experts_per_layer",
+        "cpu_experts_per_layer",
+        "formal_http_sec",
+        "predicted_sec",
+        "hourly_cost_units",
+        "window_cost_units",
+        "memory_status",
+        "host_peak_bytes",
+        "device_peaks_bytes",
+        "max_device_peak_bytes",
+        "memory_extrapolated",
+        "memory_issues",
+        "bottleneck_status",
+        "time_extrapolated_queries",
+        "leading_stage",
+        "leading_scope",
+        "leading_critical_ns",
+        "unexplained_ns",
+        "longest_request",
+        "node_scale",
+    )
+    stream = io.StringIO()
+    writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    for row in rows:
+        memory = row.get("memory", {})
+        devices = {card["device"]: card["peak_bytes"] for card in memory.get("devices", [])}
+        path = row.get("bottlenecks", {})
+        leading = next(iter(path.get("stages", [])), {})
+        writer.writerow(
+            {
+                **row.get("deployment", {}),
+                **row.get("resource_reservation", {}),
+                **row.get("work_layout", {}),
+                **row,
+                "memory_status": memory.get("status"),
+                "host_peak_bytes": memory.get("host", {}).get("peak_bytes"),
+                "device_peaks_bytes": json.dumps(devices) if devices else None,
+                "max_device_peak_bytes": memory.get("max_device_peak_bytes"),
+                "memory_extrapolated": memory.get("extrapolated"),
+                "memory_issues": " | ".join(memory.get("issues", []) + memory.get("extrapolation_reasons", [])),
+                "bottleneck_status": path.get("status"),
+                "time_extrapolated_queries": row["coverage"].get("extrapolated", 0) if row.get("coverage") else None,
+                "leading_stage": leading.get("operation"),
+                "leading_scope": leading.get("timing_scope"),
+                "leading_critical_ns": leading.get("critical_ns"),
+                "unexplained_ns": path.get("unexplained_ns"),
+                "longest_request": (path.get("longest") or {}).get("request_id"),
+                "node_scale": json.dumps(row["node_scale"], ensure_ascii=False) if row.get("node_scale") else None,
+            }
+        )
+    return stream.getvalue().encode("utf-8-sig")
+
+
 class Panel(HTTPServer):
     def __init__(self, directory: Path, port: int):
         self.tasks = Tasks(directory)
@@ -130,13 +194,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send({"error": str(error)}, 400)
 
     def get(self, route: str):
-        if route in ("/", "/panel.js", "/panel.css"):
+        if route in ("/", "/panel.js", "/results.js", "/panel.css"):
             name, kind = {
                 "/": ("index.html", "text/html"),
                 "/panel.js": ("panel.js", "text/javascript"),
+                "/results.js": ("results.js", "text/javascript"),
                 "/panel.css": ("panel.css", "text/css"),
             }[route]
             self.send((ASSETS / name).read_bytes(), content_type=kind + "; charset=utf-8")
+        elif route == "/favicon.ico":
+            self.send(b"", 204, "image/x-icon")
         elif route == "/api/bootstrap":
             self.send(
                 {
@@ -198,35 +265,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif export == "csv":
                     result = self.server.tasks.detail(identity)["result"]
                     rows = result.get("candidates", result.get("cells", []))
-                    fields = [
-                        "name",
-                        "status",
-                        "framework",
-                        "tensor_parallel",
-                        "cpu_threads",
-                        "numa_pools",
-                        "resident_experts_per_layer",
-                        "cpu_experts_per_layer",
-                        "formal_http_sec",
-                        "predicted_sec",
-                        "hourly_cost_units",
-                        "window_cost_units",
-                    ]
-                    stream = io.StringIO()
-                    writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
-                    writer.writeheader()
-                    for row in rows:
-                        layout = row.get("work_layout", {})
-                        writer.writerow(
-                            {
-                                **row,
-                                "framework": row.get("deployment", {}).get("framework"),
-                                "tensor_parallel": row.get("deployment", {}).get("tensor_parallel"),
-                                **{name: layout.get(name) for name in fields if name in layout},
-                            }
-                        )
                     self.send(
-                        stream.getvalue().encode("utf-8-sig"),
+                        result_csv(rows),
                         content_type="text/csv; charset=utf-8",
                         filename="results.csv",
                     )

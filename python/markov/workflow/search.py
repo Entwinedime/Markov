@@ -23,6 +23,26 @@ from markov.workflow.prediction import predict
 GIB = 1024**3
 
 
+def _candidate(cell: dict, prediction: dict) -> dict:
+    """Preserve prediction evidence while ranking on reservations alone."""
+    return {
+        "name": cell["name"],
+        "deployment": cell.get("deployment", prediction["deployment"]),
+        "status": cell["status"],
+        "prediction_status": cell["status"],
+        "issue": cell.get("issue"),
+        "predicted_sec": cell["formal_http_sec"],
+        "hourly_cost_units": None,
+        "window_cost_units": None,
+        "cost_gaps": cell["cost_gaps"],
+        **{
+            key: cell[key]
+            for key in ("coverage", "time_extrapolation", "memory", "bottlenecks", "node_scale")
+            if key in cell
+        },
+    }
+
+
 def positive_number(value: float, name: str) -> float:
     if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be finite and positive")
@@ -147,23 +167,15 @@ class SearchPolicy:
             return self.rank_time(prediction)
         rows = []
         for cell in prediction["cells"]:
-            participants = cell.get("deployment", prediction["deployment"])["tensor_parallel"]
             row = {
-                "name": cell["name"],
-                "deployment": cell.get("deployment", prediction["deployment"]),
-                "status": cell["status"],
-                "prediction_status": cell["status"],
-                "issue": cell.get("issue"),
-                "predicted_sec": cell["formal_http_sec"],
+                **_candidate(cell, prediction),
                 "resource_plan": None,
-                "hourly_cost_units": None,
                 "device_reserved_gib_per_rank": None,
                 "host_reserved_gib": None,
                 "device_reserved_gib": None,
                 "hourly_cost_breakdown": None,
-                "window_cost_units": None,
-                "cost_gaps": cell["cost_gaps"],
             }
+            participants = row["deployment"]["tensor_parallel"]
             reservation = cell.get("resource_reservation")
             if reservation is None or not {"storage_reserved_bytes", "bandwidth_bytes_per_sec"} <= reservation.keys():
                 if cell["status"] == "predicted":
@@ -294,19 +306,8 @@ class SearchPolicy:
         rows = []
         for cell in prediction["cells"]:
             resources = cell.get("resource_reservation", {})
-            row = {
-                "name": cell["name"],
-                "deployment": cell.get("deployment", prediction["deployment"]),
-                "status": cell["status"],
-                "prediction_status": cell["status"],
-                "issue": cell.get("issue"),
-                "predicted_sec": cell["formal_http_sec"],
-                "resource_reservation": resources,
-                "work_layout": cell.get("work_layout", {}),
-                "hourly_cost_units": None,
-                "window_cost_units": None,
-                "cost_gaps": cell["cost_gaps"],
-            }
+            row = _candidate(cell, prediction)
+            row.update(resource_reservation=resources, work_layout=cell.get("work_layout", {}))
             if cell["status"] == "predicted":
                 missing = [name for name in self.resource_limits if type(resources.get(name)) not in (int, float)]
                 if missing:

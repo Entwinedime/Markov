@@ -152,6 +152,30 @@ summary {
 .table-scroll {
     overflow-x: auto;
 }
+.diagnostics {
+    overflow-wrap: anywhere;
+}
+.diagnostics h3 {
+    font-size: 16px;
+    margin: 6px 0;
+}
+.reading,
+.path-row {
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
+    margin: 9px 0;
+}
+.path-row {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 4px 10px;
+}
+.path-row progress {
+    grid-column: 1 / -1;
+    width: 100%;
+    accent-color: #2863a5;
+    height: 9px;
+}
 table {
     border-collapse: collapse;
     width: 100%;

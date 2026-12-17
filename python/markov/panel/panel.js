@@ -216,6 +216,8 @@ function fill(request) {
     $("base-config").value = pretty(request.base.configuration || {});
     $("output").value = request.execution.output;
     $("memory").value = request.execution.memory_limit_gib || 4;
+    $("bottlenecks").checked = request.execution.bottlenecks ?? true;
+    $("record-graph").checked = request.execution.record_graph ?? false;
     $("kernel-state").value =
         request.execution.kernel_cache_initial_state || "empty";
     const capture = request.execution.capture || {};
@@ -260,6 +262,8 @@ function form() {
     );
     request.execution.output = $("output").value.trim();
     request.execution.memory_limit_gib = Number($("memory").value);
+    request.execution.bottlenecks = $("bottlenecks").checked;
+    request.execution.record_graph = $("record-graph").checked;
     request.execution.kernel_cache_initial_state = $("kernel-state").value;
     if ($("image").value.trim()) {
         request.execution.capture = JSON.parse($("capture-json").value);
@@ -325,7 +329,7 @@ async function preview() {
         text(
             box,
             "p",
-            `TP${item.deployment.tensor_parallel} 已有 ${item.response_count} 类成本响应；具体工作是否在适用域内仍需运行查询。`,
+            `TP${item.deployment.tensor_parallel} 已有 ${item.response_count} 类计时成本和 ${item.memory_observations} 份独立内存观测。运行时再检查适用范围。`,
         ),
     );
     text(
@@ -365,115 +369,6 @@ async function refresh() {
         () => safely(refresh),
         rows.some((row) => row.alive) ? 3000 : 15000,
     );
-}
-
-function results(box, report) {
-    const rows = report.candidates || report.cells;
-    if (!rows) {
-        rawDetails(box, "维护结果", report);
-        return;
-    }
-    const missing = rows.filter((row) => row.status === "missing_costs");
-    if (missing.length)
-        text(
-            box,
-            "p",
-            `${missing.length} 个配置缺少适用的成本数据，尚无完整耗时。可在共享预算内补采，或先导入同部署的独立数据再继续；缺项没有被填成零。`,
-            "notice",
-        );
-    if (rows.some((row) => row.status === "resource_accounting_unavailable"))
-        text(
-            box,
-            "p",
-            "部分配置缺少当前排序所需的资源信息。耗时预测已保留；请检查结果中的具体缺项和资源声明。",
-            "notice",
-        );
-    if (rows.some((row) => row.status === "resource_reservation_invalid"))
-        text(
-            box,
-            "p",
-            "声明的 base 非 KV 显存预留小于模型权重本身。请增加这项预留，并计入运行缓冲；这些配置没有参与费用排序。",
-            "notice",
-        );
-    rows.filter((row) => row.issue).forEach((row) =>
-        text(box, "p", `${row.name}：${row.issue}`, "notice"),
-    );
-    const baselineLabel = text(box, "label", "比较基准"),
-        select = document.createElement("select");
-    rows.forEach((row) => {
-        const option = document.createElement("option");
-        option.value = row.name;
-        option.textContent = row.name;
-        select.append(option);
-    });
-    select.value = report.baseline || rows[0]?.name || "";
-    baselineLabel.append(select);
-    if (report.selected !== undefined)
-        text(
-            box,
-            "p",
-            `${report.objective === "minimum_time" ? "资源限制内的耗时选择" : "时间约束下的成本选择"}：${report.selected || "无可行结果"}；最快：${report.fastest || "无"}。`,
-        );
-    const wrap = document.createElement("div");
-    wrap.className = "table-scroll";
-    box.append(wrap);
-    const kt = rows[0]?.deployment?.framework === "ktransformers";
-    const priced = report.candidates && report.objective !== "minimum_time";
-    function draw() {
-        wrap.replaceChildren();
-        const table = document.createElement("table"),
-            head = document.createElement("tr");
-        [
-            "配置",
-            ...(kt ? ["CPU 线程", "NUMA 池", "NPU 驻留／CPU 卸载专家（每层）"] : ["TP"]),
-            "状态",
-            "完整 HTTP（秒）",
-            "相对基准",
-            ...(priced ? ["每小时资源权重", "窗口资源权重"] : []),
-        ].forEach((name) => text(head, "th", name));
-        table.append(head);
-        const base = rows.find((row) => row.name === select.value),
-            baseTime = base?.predicted_sec ?? base?.formal_http_sec;
-        rows.forEach((row) => {
-            const tr = document.createElement("tr"),
-                seconds = row.predicted_sec ?? row.formal_http_sec;
-            const number = (value) =>
-                value == null ? "—" : Number(value).toFixed(3);
-            const work = row.work_layout || row.resource_reservation || {};
-            [
-                row.name,
-                ...(kt
-                    ? [work.cpu_threads ?? "—", work.numa_pools ?? "—", `${work.resident_experts_per_layer ?? "—"}／${work.cpu_experts_per_layer ?? "—"}`]
-                    : [row.deployment?.tensor_parallel ?? "—"]),
-                labels[row.status] || row.status,
-                number(seconds),
-                baseTime && seconds != null
-                    ? `${((seconds / baseTime - 1) * 100).toFixed(2)}%`
-                    : "—",
-                ...(priced ? [number(row.hourly_cost_units), number(row.window_cost_units)] : []),
-            ].forEach((value) => text(tr, "td", String(value)));
-            table.append(tr);
-        });
-        wrap.append(table);
-    }
-    select.onchange = draw;
-    draw();
-    text(
-        box,
-        "p",
-        "耗时为完整正式 HTTP 预测。缺项或不支持保留其状态；这里没有正常实测，不能据此判断精度。",
-        "hint",
-    );
-    if (report.qualification)
-        text(
-            box,
-            "p",
-            report.objective === "minimum_time"
-                ? "只比较本次提供的候选，不计算资源费用。内存预留量不等于实测峰值，配置是否能部署仍需核对。"
-                : "资源费用按声明的容量、带宽和单价计算，不包含模型启动和完整账单。适用范围见下方完整结果。",
-            "hint",
-        );
-    rawDetails(box, "成本缺口、资源与适用范围（完整结果）", report);
 }
 
 async function detail() {
@@ -663,7 +558,7 @@ async function init() {
                 text(
                     box,
                     "p",
-                    `${database.captures} 次独立采集，${database.measurements} 条测量。`,
+                    `${database.captures} 次独立采集，${database.measurements} 条计时，${database.memory_observations} 份内存观测。`,
                 );
                 database.deployments.forEach((item) =>
                     rawDetails(

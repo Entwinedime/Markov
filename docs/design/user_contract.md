@@ -165,7 +165,7 @@ scripts/markov.sh panel --directory data/panel --port 8765
 面板默认新采 semantic，导入请求保留原 detail；这不会授予完整细图回放资格。普通预测可以直接复用性能库，只有缺少的独立工作才按整组预算采集。
 
 同一面板目录同时运行一个任务，设备互斥仍由原 DeviceTask 管理。页面刷新和服务重启只重新读取原 worker 身份；停止与继续只作用于本任务，历史预算不清零。预测捕获停止后，任务与工作流进度均标为 stopped，容器回收完成后才能继续。停止未完成、成本缺项、资源声明缺项和不支持分别保留状态，不填零或冒充推荐。
-已完成任务可复用输入；新结果用不同 output 保留原报告，沿用原 output 则复用对应采集并更新该目录的预测报告。应用不读取 target 正常真值。
+已完成任务可复用输入。沿用相同的 `output` 会核对采集条件，复用匹配的采集并更新工作目录中的报告。面板给每次完成的任务保留当时的报告、进度和预算，可从原任务下载。命令行要同时保留多份报告时，请使用不同的 `output`。应用不读取目标正常真值。
 
 结果展示完整正式 HTTP、目标配置比较及已声明资源的排序/费用。没有声明带宽配额时，耗时预测仍可完成，资源排序报告不完整；价格属于用户声明的相对权重。
 CSV 用于表格阅读，JSON 下载保留完整正式报告，页面只读取展示摘要。数据页只列已登记来源、数据库响应和训练来源；显式维护沿用 maintain 合同，不扫描或删除整机资产。
@@ -286,6 +286,23 @@ KT 的 calibrate 观察完整串行前向及逐层路由，以 ktransformers_reg
 
 ```bash
 PYTHONPATH=python python3 examples/serving/observer.py "$off1" "$on1" "$on2" "$off2"
+```
+
+### 为预测准备内存依据
+
+第一次在某个部署上维护内存时，用另一份有代表性的短请求运行 `calibrate`，开启 `execution.capture.observe_memory`。选择与目标相同的平台、推理框架、模型和 TP。在维护机上保留该目录及原始权重索引，KT 还需要 GGUF 文件头。用 `maintain` 导入返回的 `region_measurements.json`，适配器为 `sglang_regions` 或 `ktransformers_regions`。只导入内存时，维护请求只填 `database`、`deployment` 和 `imports`，省略 `training` 与 `output`。
+
+外部观察会扰动时间。观测任务只提供内存依据，不能选作计时训练。需要补时间时另跑关闭观测的校准。自动补采计时也会关闭观测。导入只增加独立事实，保留已发布的计时模型。使用 `performance.database` 的任务在下次预测时取得该部署的观测。若直接指定 `performance.models`，只使用该文件所带的依据，即使同时声明数据库和预算也不会自动补采。
+
+导入区域采集时保留同目录的 `capture_input.json`，由它区分采集用途。KT 旧库若未保留逐层专家负载，可以继续使用已导出的计时模型。要训练新模型或扩展旧库的覆盖范围，请用 `maintain` 把原始独立采集导入一个新数据库，明确选择干净的 `training` 来源。已有逐层路由和配置时无需重新运行模型。CPU 绑核、配额或运行环境改变后，应重新核对适用性。
+
+在 `plan` 的 `maintained_selections` 核对每种 TP 的 `memory_observations` 数量。数量只表示有记录，具体是否可用由布局、采样范围和实际执行决定。不提供内存观测也能预测时间。禁止将正常 HTTP 评价目录或目标 profile 导入训练库。
+
+评价时可以把一个或多个干净的 `normal_observation.json` 路径，以及独立打开内存观测的 `normal_observation.json` 交给[配对示例](../../examples/serving/compare.py)。它按请求身份核对输入，以干净耗时均值计误差，内存保留每张卡的字节差值。只有部分采样的峰值单列，不计为通过。
+
+```bash
+PYTHONPATH=python python3 examples/serving/compare.py --prediction "$report" --target "$name" \
+  --normal "$clean" --observed "$observed"
 ```
 
 ### SGLang 输入分支观察
@@ -535,6 +552,18 @@ python3 -m markov.adapters.sglang.input_kernels --recipe /path/to/recipe.json --
 准备阶段可影响正式窗口的缓存和后台 I/O，必须连续执行；完整 HTTP 只统计正式请求边界。
 
 ## 结果与诊断
+
+### 单个配置的时间、内存与关键路径
+
+在 `predict` 报告的 `cells` 或搜索结果的 `candidates` 中按 `name` 选目标。三项结果可以分别成立。无正常对照时只报告预测值和依据。
+
+- 时间是首个正式请求发出到最后一个正式响应完成之间的秒数。`coverage` 统计计时查询来源，`time_extrapolation` 按工作与变量列出越界查询的范围。`cost_gaps` 是无法提供的成本，没有填成零。
+- `memory.host` 是服务进程组的 PSS，`memory.devices` 按逻辑设备编号列出各卡，`max_device_peak_bytes` 取最大单卡。数值单位是字节。`peak_request` 是首次达到模型峰值的请求，`peak_request_interval_ns` 给出它在仿真时钟上的范围，`components_at_peak_bytes` 保留同一时刻的组成。`sources`、`basis`、`extrapolation_reasons` 和 `issues` 分别说明观测、推导、外推和缺项。
+- `memory.status` 取 `predicted`、`partial` 或 `unavailable`。某一域只有已知分配量时，`peak_bytes` 留空，`known_allocation_bytes` 单列。卡间峰值不能相加当成同一时刻的总量。预测覆盖正式窗口，不能据此保证服务启动。`process_peak_rss_bytes` 是预测程序自身的占用。
+- `bottlenecks` 从最后一个响应回溯阻塞它的依赖。`stages` 按关键路径纳秒数排序，保留前六项和其余合计。`critical_ns` 的和加 `unexplained_ns` 等于 `formal_ns`。`interval_sum_ns` 包含可重叠的工作，`off_path_ns` 是未进入所选路径的部分。`tail_ns` 只记最后响应之后还运行了多久。`longest` 给出最长一段、请求、资源及前驱，`tied_joins` 提醒有其他同时就绪的路径。
+- `suggested_scale` 给出可以单独缩短 10% 再比较的工作。将该对象放入 `execution.node_scale` 数组并重新运行 `predict`，检查实际命中数和完整耗时。原路径上影响最大的工作未必能节省等量的时间。验证配置变化时撤销缩放，修改真实可调参数后重新预测。
+
+`execution.bottlenecks` 默认开启，只保留摘要。设为 `false` 可关闭。`execution.record_graph` 默认关闭，单独控制保存完整执行图。两项都开启时，`execution_graph.critical_path` 可以逐步检查路径和并列依赖。`bottleneck_analysis_sec` 与 `simulation_sec` 有重合，不能相加算作总开销。面板采用 GiB 和秒显示，CSV 保留字节、秒和纳秒字段，JSON 保留全部依据。
 
 ### 显式成本回放
 

@@ -5,6 +5,7 @@
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <title>Markov · 性能预测</title>
         <link rel="stylesheet" href="/panel.css" />
+        <script defer src="/results.js"></script>
         <script defer src="/panel.js"></script>
     </head>
     <body>
@@ -146,7 +147,7 @@
                 <div class="grid">
                     <label>结果目录<input id="output" required /></label
                     ><label
-                        >预测内存上限（GiB）<input
+                        >预测器进程内存上限（GiB）<input
                             id="memory"
                             type="number"
                             min="1"
@@ -169,6 +170,10 @@
                             id="allow-sampling"
                             type="checkbox"
                         />允许在共享预算内补采缺失成本</label
+                    ><label class="check"
+                        ><input id="bottlenecks" type="checkbox" checked />分析响应的关键路径</label
+                    ><label class="check"
+                        ><input id="record-graph" type="checkbox" />保存完整执行图（用于回放，文件较大）</label
                     >
                 </div>
                 <details>
