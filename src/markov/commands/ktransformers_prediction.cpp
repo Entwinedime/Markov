@@ -6,9 +6,15 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <numeric>
+#include <optional>
 #include <set>
+#include <string>
 #include <sys/resource.h>
+#include <utility>
+#include <variant>
+#include <vector>
 
 namespace markov::commands {
 
@@ -20,9 +26,13 @@ nlohmann::json prediction_report(const adapters::ktransformers::PreparedPredicti
     auto & selected = input.costs.at(1);
     cost::Queries costs(selected.models, &source);
     auto cells = Json::array();
-    double maximum_query = 0;
+
+    // The serial KT source has one complete prefill per request, in client order.
+    std::vector<std::size_t> prefill_tokens;
     for (const auto & batch : input.batches)
-        maximum_query = std::max(maximum_query, observations.cost_observations[batch.source_cost].work.features.at("query_tokens"));
+        if (batch.iteration == 0) prefill_tokens.push_back(batch.query_tokens);
+    const auto maximum_query = std::ranges::max(prefill_tokens);
+
     for (const auto & target : input.targets) {
         if (target.infeasible) {
             cells.push_back({
@@ -54,18 +64,19 @@ nlohmann::json prediction_report(const adapters::ktransformers::PreparedPredicti
         }
         const auto begin = std::chrono::steady_clock::now();
         adapters::ktransformers::Program program(input, target);
-        auto result = simulation::ProgramExecution(program, costs, 1, input.node_scale, input.record_graph).run();
+        auto result = simulation::ProgramExecution(program, costs, 1, input.node_scale, input.record_graph, input.bottlenecks).run();
         const bool complete = program.complete() && result.cost_gaps.empty();
         auto requests = Json::array();
         std::optional<graph::Time> formal_begin, formal_end;
         for (std::size_t id = 0; id < program.requests().size(); ++id) {
             const auto & request = program.requests()[id];
             Json row{
-                {     "request", observations.requests[id].identity },
-                {      "formal",   observations.requests[id].formal },
-                {    "start_ns",                            nullptr },
-                { "response_ns",                            nullptr },
-                {    "http_sec",                            nullptr }
+                {        "request", observations.requests[id].identity },
+                {         "formal",   observations.requests[id].formal },
+                { "prefill_tokens",              prefill_tokens.at(id) },
+                {       "start_ns",                            nullptr },
+                {    "response_ns",                            nullptr },
+                {       "http_sec",                            nullptr }
             };
             if (request.completed) {
                 const auto start = result.execution.starts_ns[*request.start];
@@ -117,32 +128,33 @@ nlohmann::json prediction_report(const adapters::ktransformers::PreparedPredicti
         if (input.resource_envelope.contains("memory_limit_bytes") && !input.resource_envelope.at("memory_limit_bytes").is_null())
             resources["host_memory_reserved_bytes"] = input.resource_envelope.at("memory_limit_bytes");
         cells.push_back({
-            {                  "name",                                                  target.name                                      },
-            {            "deployment",                                                                                   input.deployment },
-            {         "configuration",                                                                               target.configuration },
-            {           "work_layout",
+            { "name", target.name },
+            { "deployment", input.deployment },
+            { "configuration", target.configuration },
+            { "work_layout",
              { { "cpu_threads", target.cpu_threads },
-             { "numa_pools", target.numa_pools },
-             { "resident_experts_per_layer", target.resident_experts },
-             { "cpu_experts_per_layer", input.batches.front().layers.front().expert_counts.size() - target.resident_experts },
-             { "routing", "Base per-layer expert histograms; target routing is not read" },
-             { "region_scope", "Complete serial forward includes dense/MoE work and internal CPU/NPU overlap" } }                        },
-            {      "sampling_context",                                                                                           sampling },
-            {  "resource_reservation",                                                                                          resources },
-            {                "status",                                                           complete ? "predicted" : "missing_costs" },
-            {         "e2e_predicted",                                                                                           complete },
-            {       "formal_http_sec", complete && formal_begin && formal_end ? Json((*formal_end - *formal_begin) / 1e9) : Json(nullptr) },
-            { "background_finish_sec",                                     complete ? Json(result.work_finished_ns / 1e9) : Json(nullptr) },
-            {             "cost_gaps",                                                                                    std::move(gaps) },
-            {              "coverage",                                                                                std::move(coverage) },
-            {            "node_scale",                                                                                 std::move(scaling) },
-            {       "generated_nodes",                                                                     result.execution.states.size() },
-            {        "executed_nodes",                                                                          result.execution.executed },
-            {       "generated_edges",                                                                             result.execution.edges },
-            {              "requests",                                                                                std::move(requests) },
-            {        "simulation_sec",                    std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count() }
+                { "numa_pools", target.numa_pools },
+                { "resident_experts_per_layer", target.resident_experts },
+                { "cpu_experts_per_layer", input.batches.front().layers.front().expert_counts.size() - target.resident_experts },
+                { "routing", "Base per-layer expert histograms; target routing is not read" },
+                { "region_scope", "Complete serial forward includes dense/MoE work and internal CPU/NPU overlap" } } },
+            { "sampling_context", sampling },
+            { "resource_reservation", resources },
+            { "status", complete ? "predicted" : "missing_costs" },
+            { "e2e_predicted", complete },
+            { "formal_http_sec", complete && formal_begin && formal_end ? Json((*formal_end - *formal_begin) / 1e9) : Json(nullptr) },
+            { "background_finish_sec", complete ? Json(result.work_finished_ns / 1e9) : Json(nullptr) },
+            { "cost_gaps", std::move(gaps) },
+            { "coverage", std::move(coverage) },
+            { "time_extrapolation", extrapolation_report(selected.models, result.extrapolation) },
+            { "node_scale", std::move(scaling) },
+            { "generated_nodes", result.execution.states.size() },
+            { "executed_nodes", result.execution.executed },
+            { "generated_edges", result.execution.edges },
+            { "requests", std::move(requests) },
+            { "simulation_sec", std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count() }
         });
-        if (result.graph) cells.back()["execution_graph"] = generated_graph_report(result);
+        if (complete) attach_trajectory(cells.back(), result, *program.requests().back().response);
     }
     std::set<std::string> sources, assumptions;
     for (const auto id : costs.limited_models()) {

@@ -211,6 +211,7 @@ void CacheProgram::finish_compute(ProgramRuntime & runtime, std::size_t request)
         running.pin.reset();
     }
     requests_[request].work_completed = cause_;
+    requests_[request].new_preparation = running.compute->stats().new_preparation;
     compute_stats_.add(running.compute->stats());
     running.compute.reset();
     if (request_ == requests_.size() && std::ranges::none_of(running_, [](const RunningRequest & current) { return bool(current.compute); })) controller_turn();
@@ -450,7 +451,7 @@ void CacheProgram::query(ProgramRuntime & runtime, std::span<const PrefixId> loo
                 {           { "requests", 1 }, { "input_tokens", static_cast<double>(prompt_tokens) }, { "page_tokens", static_cast<double>(page_tokens_) } }
             };
             PlannedMutation mutation{ 0, { { running.callers.front(), std::cref(broadcast), action(ActionKind::BroadcastDone, request_), true } }, {} };
-            if (runtime.records_graph()) mutation.operations.front().position = OperationPosition{ request_, 0, 0, "broadcast" };
+            if (runtime.records_positions()) mutation.operations.front().position = OperationPosition{ request_, 0, 0, "broadcast" };
             submit(runtime, std::move(mutation));
             request_stage_ = RequestStage::Broadcasting;
             return;
@@ -470,21 +471,18 @@ void CacheProgram::query(ProgramRuntime & runtime, std::span<const PrefixId> loo
         if (!regions_->transfer_source_control && !running.frontend_control_complete) {
             group_control = begin;
             mutation.operations.push_back({ running.callers.front(), std::cref(control_work), std::nullopt, true });
+            if (runtime.records_positions()) mutation.operations.front().position = OperationPosition{ request_, 0, std::nullopt, "before_prepare" };
             if (issued) mutation.dependencies.push_back({ *issued, begin, graph::EdgeKind::DataDependency });
         }
-        for (const auto caller : running.callers) {
+
+        // With transferred admission costs, callers are already in rank order.
+        for (std::size_t rank = 0; rank < running.callers.size(); ++rank) {
+            const auto caller = running.callers[rank];
             const auto node = begin + mutation.operations.size();
             PlannedOperation control{ caller, Boundary{}, action(ActionKind::QuerySubmitted, request_) };
-            const auto gap = running.admission_gaps.find(caller);
-            if (gap != running.admission_gaps.end()) control.cost = SourceRegionGap{ gap->second };
-            if (runtime.records_graph() && gap != running.admission_gaps.end()) {
-                for (const auto frame_id : source_.request_frames(request.identity)) {
-                    const auto & frame = observed.compute_frames[frame_id];
-                    if (frame.phase == Phase::Prefill && frame.preparation_region && frame.preparation_region->resource == caller) {
-                        control.position = OperationPosition{ request_, 0, frame.participant, "before_prepare" };
-                        break;
-                    }
-                }
+            if (const auto gap = running.admission_gaps.find(caller); gap != running.admission_gaps.end()) {
+                control.cost = SourceRegionGap{ gap->second };
+                if (runtime.records_positions()) control.position = OperationPosition{ request_, 0, rank, "before_prepare" };
             }
             mutation.operations.push_back(std::move(control));
             if (group_control) mutation.dependencies.push_back({ *group_control, node, graph::EdgeKind::DataDependency });
@@ -788,7 +786,7 @@ void CacheProgram::on_event(ProgramRuntime & runtime, const simulation::Event & 
         PlannedMutation mutation{ 0,
                                   { { running.callers[rank], std::cref(work), action(ActionKind::PollReturned, request), true } },
                                   { { event.identity, runtime.next_node(), graph::EdgeKind::ResourceOrder } } };
-        if (runtime.records_graph())
+        if (runtime.records_positions())
             mutation.operations.front().position = OperationPosition{ request, requests_[request].prefetch_poll_rounds - 1, std::nullopt, "scheduler_idle" };
         submit(runtime, std::move(mutation));
     }
@@ -844,7 +842,17 @@ void CacheProgram::on_event(ProgramRuntime & runtime, const simulation::Event & 
         advance(runtime);
     }
     else if (event.action.kind == std::to_underlying(ActionKind::ResponseDone)) {
-        requests_[request_++].completed = true;
+
+        // Capture the live allocator's high-water marks before background drain.
+        auto & result = requests_[request_++];
+        result.completed = true;
+        result.peak_host_pages = cache_.peak_pages(Tier::Host);
+        result.peak_device_pages = cache_.peak_pages(Tier::Device);
+
+        // A reservation alone need not touch host memory. Backups finish as a
+        // group. Physical file copies count even if a timeout rejects the page.
+        result.host_written_rank_pages = backed_up_pages_ * backend_.participants + (storage_ ? storage_->stats().rank_copied_pages : 0);
+
         if (request_ == requests_.size() && std::ranges::none_of(running_, [](const RunningRequest & current) { return bool(current.compute); }))
             controller_turn();
         if (request_ < requests_.size()) {
@@ -882,14 +890,18 @@ void CacheProgram::on_event(ProgramRuntime & runtime, const simulation::Event & 
     else if (event.action.kind == std::to_underlying(ActionKind::CopyDone)) {
         const auto transfer = event.action.subject;
         auto pending = std::move(copies_.at(transfer));
+
         // Publish the all-layer batch after every participant and retained caller
         // has completed; then acknowledge and release the source pins.
         cache_.publish_all(transfer);
         cache_.acknowledge(transfer);
         completed_copies_.push_back({ pending.kind, pending.pages, std::move(pending.caller_returns), std::move(pending.copy_completions), event.identity });
-        if (storage_ && pending.kind == CopyKind::Backup) storage_->enqueue_write(runtime, pending.node, std::move(pending.storage_pages), event.identity);
+        if (pending.kind == CopyKind::Backup) {
+            backed_up_pages_ += pending.pages;
+            if (storage_) storage_->enqueue_write(runtime, pending.node, std::move(pending.storage_pages), event.identity);
+        }
+        else requests_[pending.request].loaded_pages += pending.pages;
         copies_.erase(transfer);
-        if (pending.kind == CopyKind::Load) requests_[pending.request].loaded_pages += pending.pages;
         if (pending.evict_after) return;
         if (waiting_) advance(runtime);
     }

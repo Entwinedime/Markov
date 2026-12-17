@@ -2,6 +2,9 @@
 #include "markov/trace_graph/source/chrome_reader.hpp"
 
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -9,6 +12,8 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
+#include <vector>
 
 namespace markov::adapters {
 namespace {
@@ -210,7 +215,9 @@ SourceCpuCosts read_source_cpu_costs(const std::filesystem::path & path, const s
 
 SelectedCosts read_cost_models(const std::filesystem::path & path) {
     const auto raw = read_json(path);
-    fields(raw, { "deployment", "models" });
+
+    // The serving workflow consumes memory evidence after simulation.
+    fields(raw, { "deployment", "models" }, { "memory_evidence" });
     if (!raw.at("models").is_array()) throw std::runtime_error("Cost models must be an array");
     std::vector<cost::Model> models;
     for (const auto & entry : raw.at("models")) models.push_back(model(entry));

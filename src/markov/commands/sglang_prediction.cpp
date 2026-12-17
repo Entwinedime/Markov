@@ -6,11 +6,16 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <iostream>
+#include <map>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <sys/resource.h>
+#include <utility>
 #include <variant>
 
 namespace markov::commands {
@@ -128,7 +133,7 @@ nlohmann::json prediction_report(const adapters::sglang::PreparedPrediction & in
         simulation::ProgramResult result;
         if (!program.issue()) {
             try {
-                result = simulation::ProgramExecution(program, costs, program.resources(), input.node_scale, input.record_graph).run();
+                result = simulation::ProgramExecution(program, costs, program.resources(), input.node_scale, input.record_graph, input.bottlenecks).run();
             }
             catch (const std::runtime_error & error) {
                 const auto completed =
@@ -155,17 +160,21 @@ nlohmann::json prediction_report(const adapters::sglang::PreparedPrediction & in
                 formal_end = end;
             }
             requests.push_back({
-                {              "request",                 observations.requests[id].identity },
-                {               "formal",                   observations.requests[id].formal },
-                {             "start_ns",               start ? Json(*start) : Json(nullptr) },
-                {          "response_ns",                   end ? Json(*end) : Json(nullptr) },
-                {             "http_sec", done ? Json((*end - *start) / 1e9) : Json(nullptr) },
-                {     "device_hit_pages",                           request.device_hit_pages },
-                {         "loaded_pages",                               request.loaded_pages },
-                { "failed_load_attempts",                       request.failed_load_attempts },
-                {       "prefill_tokens",                             request.prefill_tokens }
+                {                 "request",                 observations.requests[id].identity },
+                {                  "formal",                   observations.requests[id].formal },
+                {                "start_ns",               start ? Json(*start) : Json(nullptr) },
+                {             "response_ns",                   end ? Json(*end) : Json(nullptr) },
+                {                "http_sec", done ? Json((*end - *start) / 1e9) : Json(nullptr) },
+                {        "device_hit_pages",                           request.device_hit_pages },
+                {            "loaded_pages",                               request.loaded_pages },
+                {    "failed_load_attempts",                       request.failed_load_attempts },
+                {          "prefill_tokens",                             request.prefill_tokens },
+                {         "new_preparation",                            request.new_preparation },
+                {         "peak_host_pages",                            request.peak_host_pages },
+                {       "peak_device_pages",                          request.peak_device_pages },
+                { "host_written_rank_pages",                    request.host_written_rank_pages }
             });
-            if (result.graph) {
+            if (done && result.graph) {
                 requests.back()["start_node"] = result.graph->operation_nodes[*request.start].value();
                 requests.back()["response_node"] = result.graph->operation_nodes[*request.response].value();
             }
@@ -208,33 +217,34 @@ nlohmann::json prediction_report(const adapters::sglang::PreparedPrediction & in
                 { "matched_nodes", result.scale_matches.empty() ? 0 : result.scale_matches[id] }
             });
         cells.push_back({
-            {                  "name",                                                  target.name                                      },
-            {            "deployment",                                                                                  target.deployment },
-            {           "work_layout",                                                                                 target.work_layout },
-            {      "sampling_context",                                                                                    target_sampling },
-            {         "configuration",                                                                               target.configuration },
-            {  "cache_capacity_pages",                                                                                           capacity },
-            {  "resource_reservation",                                                                                        reservation },
-            {                "status",
+            { "name", target.name },
+            { "deployment", target.deployment },
+            { "work_layout", target.work_layout },
+            { "sampling_context", target_sampling },
+            { "configuration", target.configuration },
+            { "cache_capacity_pages", capacity },
+            { "resource_reservation", reservation },
+            { "status",
              complete          ? "predicted"
-             : program.issue() ? "structure_unavailable"
-             : "missing_costs"                                                                                                           },
-            {                 "issue",                                           program.issue() ? Json(*program.issue()) : Json(nullptr) },
-            {             "cost_gaps",                                                                                    std::move(gaps) },
-            {         "e2e_predicted",                                                                                           complete },
-            {       "formal_http_sec", complete && formal_begin && formal_end ? Json((*formal_end - *formal_begin) / 1e9) : Json(nullptr) },
-            { "background_finish_sec",                                     complete ? Json(result.work_finished_ns / 1e9) : Json(nullptr) },
-            {       "generated_nodes",                                                                     result.execution.states.size() },
-            {        "executed_nodes",                                                                          result.execution.executed },
-            {       "generated_edges",                                                                             result.execution.edges },
-            {              "coverage",                                                                                std::move(coverage) },
-            {            "node_scale",                                                                                 std::move(scaling) },
-            {    "backup_submissions",                                                                                  program.backups() },
-            {      "load_submissions",                                                                                    program.loads() },
-            {              "requests",                                                                                std::move(requests) },
-            {        "simulation_sec",                                        std::chrono::duration<double>(Clock::now() - begin).count() }
+              : program.issue() ? "structure_unavailable"
+                                : "missing_costs" },
+            { "issue", program.issue() ? Json(*program.issue()) : Json(nullptr) },
+            { "cost_gaps", std::move(gaps) },
+            { "e2e_predicted", complete },
+            { "formal_http_sec", complete && formal_begin && formal_end ? Json((*formal_end - *formal_begin) / 1e9) : Json(nullptr) },
+            { "background_finish_sec", complete ? Json(result.work_finished_ns / 1e9) : Json(nullptr) },
+            { "generated_nodes", result.execution.states.size() },
+            { "executed_nodes", result.execution.executed },
+            { "generated_edges", result.execution.edges },
+            { "coverage", std::move(coverage) },
+            { "time_extrapolation", extrapolation_report(input.costs.at(tp).models, result.extrapolation) },
+            { "node_scale", std::move(scaling) },
+            { "backup_submissions", program.backups() },
+            { "load_submissions", program.loads() },
+            { "requests", std::move(requests) },
+            { "simulation_sec", std::chrono::duration<double>(Clock::now() - begin).count() }
         });
-        if (result.graph) cells.back()["execution_graph"] = generated_graph_report(result);
+        if (complete) attach_trajectory(cells.back(), result, *program.requests().back().response);
         if (const auto * storage = program.storage()) {
             const auto & stats = storage->stats();
             cells.back()["host_evicted_pages"] = program.host_evicted_pages();

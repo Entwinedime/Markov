@@ -15,7 +15,7 @@ std::optional<graph::NodeId> Storage::control_response(ProgramRuntime & runtime,
     // This is a readiness response, not exclusive service on one CPU thread.
     PlannedMutation mutation{ owner, { { foreground_[request].callers.front(), std::cref(work), action(completion, request), true } }, {} };
     if (cause) mutation.dependencies.push_back({ *cause, node, graph::EdgeKind::DataDependency });
-    if (runtime.records_graph()) mutation.operations.front().position = OperationPosition{ request, 0, 0, port };
+    if (runtime.records_positions()) mutation.operations.front().position = OperationPosition{ request, 0, 0, port };
     return runtime.submit(std::move(mutation));
 }
 

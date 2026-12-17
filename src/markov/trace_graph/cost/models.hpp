@@ -3,6 +3,7 @@
 #include "markov/trace_graph/graph/graph.hpp"
 #include "markov/trace_graph/planning/work.hpp"
 
+#include <cstddef>
 #include <map>
 #include <optional>
 #include <set>
@@ -16,6 +17,9 @@ struct Range {
     double lower;
     double upper;
 };
+
+// Outside coordinates grouped by the independent response that supplied time.
+using Extrapolation = std::map<std::size_t, std::map<std::string, Range>>;
 
 struct HingeTerm {
     std::string feature;

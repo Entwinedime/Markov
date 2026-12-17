@@ -3,6 +3,7 @@
 #include "markov/adapters/ktransformers/observations.hpp"
 #include "markov/trace_graph/planning/program.hpp"
 
+#include <cstddef>
 #include <deque>
 #include <filesystem>
 #include <map>
@@ -23,12 +24,14 @@ struct PreparedPrediction {
     PreparedSource source;
     std::vector<Batch> batches;
     std::vector<std::size_t> request_tails;
+    std::size_t expert_blocks;
     nlohmann::json deployment;
     std::map<std::size_t, SelectedCosts> costs;
     std::map<std::size_t, std::filesystem::path> models_paths;
     std::vector<PredictionTarget> targets;
     std::vector<trace_graph::cost::ScalingRule> node_scale;
     bool record_graph;
+    bool bottlenecks;
     nlohmann::json resource_envelope;
 };
 

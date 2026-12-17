@@ -80,6 +80,10 @@ class ProgramRuntime {
 public:
     virtual ~ProgramRuntime() = default;
     virtual graph::NodeId next_node() const = 0;
+
+    // Request/rank addresses are cheap. Full token ancestry belongs only
+    // to detailed graph export for matching against independent observations.
+    virtual bool records_positions() const = 0;
     virtual bool records_graph() const = 0;
     virtual graph::Time now_ns() const = 0;
     virtual std::optional<graph::NodeId> submit(PlannedMutation mutation) = 0;

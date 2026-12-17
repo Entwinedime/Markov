@@ -13,6 +13,7 @@ void ComputeStats::add(const ComputeStats & other) {
     participant_arrivals += other.participant_arrivals;
     compute_calls += other.compute_calls;
     compute_services += other.compute_services;
+    new_preparation |= other.new_preparation;
     for (const auto & [role, values] : other.preparations) {
         preparations[role].sequences += values.sequences;
         preparations[role].operations += values.operations;

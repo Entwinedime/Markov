@@ -3,8 +3,10 @@
 #include "markov/trace_graph/cost/queries.hpp"
 #include "markov/trace_graph/cost/scaling.hpp"
 #include "markov/trace_graph/planning/program.hpp"
+#include "markov/trace_graph/simulation/critical_path.hpp"
 #include "markov/trace_graph/simulation/execution.hpp"
 
+#include <cstddef>
 #include <map>
 #include <optional>
 #include <set>
@@ -34,10 +36,13 @@ struct ProgramResult {
     ExecutionResult execution;
     std::vector<CostGap> cost_gaps;
     std::map<cost::Coverage, std::size_t> coverage;
+    cost::Extrapolation extrapolation;
     std::vector<std::size_t> scale_matches;
     std::optional<GeneratedGraph> graph;
     std::vector<OperationEvidence> operations;
     graph::Time work_finished_ns = 0;
+    std::optional<CriticalPath> critical;
+    double attribution_sec = 0;
 };
 
 // Bridge typed work to the existing clock. Rules never receive cost responses;
@@ -45,9 +50,10 @@ struct ProgramResult {
 class ProgramExecution final : public planning::ProgramRuntime, private EventReceiver {
 public:
     ProgramExecution(planning::Program & program, cost::Queries & costs, std::size_t resources, std::span<const cost::ScalingRule> scaling = {},
-                     bool record_graph = false);
+                     bool record_graph = false, bool bottlenecks = false);
     ProgramResult run();
     graph::NodeId next_node() const override { return clock_.next_node(); }
+    bool records_positions() const override { return record_graph_ || critical_.has_value(); }
     bool records_graph() const override { return record_graph_; }
     graph::Time now_ns() const override { return clock_.now_ns(); }
     std::optional<graph::NodeId> submit(planning::PlannedMutation mutation) override;
@@ -62,6 +68,7 @@ private:
     Execution clock_;
     cost::NodeScale scaling_;
     bool record_graph_;
+    std::optional<CriticalPath> critical_;
     std::vector<OperationEvidence> operations_;
     std::vector<CostGap> gaps_;
 
@@ -69,6 +76,7 @@ private:
     // discovery order in gaps_ while merging repeated missing work points.
     std::set<const cost::Response *> seen_gaps_;
     std::map<cost::Coverage, std::size_t> coverage_;
+    cost::Extrapolation extrapolation_;
     std::optional<graph::Time> work_finished_ns_;
 };
 

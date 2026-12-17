@@ -33,7 +33,7 @@ void Storage::start_query(ProgramRuntime & runtime, std::size_t request) {
     const auto node = runtime.next_node();
     PlannedMutation mutation{ owner, { { resource_begin_ + 2 * participants_, std::cref(work), action(ActionKind::Queried, request) } }, {} };
     if (cause) mutation.dependencies.push_back({ *cause, node, graph::EdgeKind::Submission });
-    if (runtime.records_graph()) mutation.operations.front().position = OperationPosition{ request, 0, 0, "storage_query" };
+    if (runtime.records_positions()) mutation.operations.front().position = OperationPosition{ request, 0, 0, "storage_query" };
     runtime.submit(std::move(mutation));
 }
 

@@ -1,17 +1,26 @@
 #include "markov/adapters/ktransformers/prediction.hpp"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <utility>
+#include <variant>
+#include <vector>
 
 namespace markov::adapters::ktransformers {
 namespace {
 
 using namespace trace_graph;
 using Json = nlohmann::json;
+constexpr std::size_t qk_k = 256;
 
 std::size_t positive(const Json & raw, const char * name) {
     const auto & value = raw.at(name);
@@ -79,6 +88,10 @@ PreparedPrediction prepare_prediction(const Json & raw, source::ProfileManifest 
     if (selected.deployment != deployment) throw std::runtime_error("KT independent costs belong to another deployment");
     paths.emplace(1, raw.at("models").at("1").get<std::string>());
     costs.emplace(1, std::move(selected));
+
+    const auto expert_width = positive(model, "moe_intermediate_size");
+    if (expert_width % qk_k) throw std::runtime_error("KT expert width does not contain whole LLAMAFILE gate/up blocks");
+    const auto expert_blocks = expert_width / qk_k;
     std::vector<PredictionTarget> targets;
     const std::set<std::string> variable{ "kt_cpuinfer", "kt_threadpool_count", "kt_num_gpu_experts" };
     for (const auto & item : raw.at("targets")) {
@@ -92,13 +105,13 @@ PreparedPrediction prepare_prediction(const Json & raw, source::ProfileManifest 
         const auto threads = positive(configuration, "kt_cpuinfer");
         const auto pools = positive(configuration, "kt_threadpool_count");
         const auto resident = positive(configuration, "kt_num_gpu_experts");
-        const auto expert_width = positive(model, "moe_intermediate_size");
-        if (threads < pools || expert_width % pools || expert_width % 256 || pools > expert_width / 256 || resident >= positive(model, "n_routed_experts"))
+        if (threads < pools || expert_width % pools || pools > expert_blocks || resident >= positive(model, "n_routed_experts"))
             throw std::runtime_error("KT CPU pools or expert partition are not valid for the native backend geometry");
         auto infeasible = binding_issue(captured.value("resource_envelope", Json::object()), threads, pools);
         targets.push_back({ item.at("name").get<std::string>(), std::move(configuration), threads, pools, resident, std::move(infeasible) });
     }
-    auto source = read_source(std::move(manifest), captured);
+
+    auto source = read_source(std::move(manifest), captured, expert_blocks);
     if (source.source.context.observations().requests.size() != workload.at("requests").size())
         throw std::runtime_error("KT client report does not match the requested workload");
     for (std::size_t id = 0; id < workload.at("requests").size(); ++id) {
@@ -117,30 +130,45 @@ PreparedPrediction prepare_prediction(const Json & raw, source::ProfileManifest 
     return { std::move(source.source),
              std::move(source.batches),
              std::move(source.request_tails),
+             expert_blocks,
              deployment,
              std::move(costs),
              std::move(paths),
              std::move(targets),
              read_node_scale(raw.value("node_scale", Json::array())),
              raw.value("record_graph", false),
+             raw.value("bottlenecks", true),
              captured.value("resource_envelope", Json::object()) };
 }
 
 void Program::start(planning::ProgramRuntime & runtime) {
     planning::PlannedMutation mutation{ 0, {}, {} };
     const auto & source = input_.source.context.observations();
+    const auto client_delay = [](const planning::PlannedOperation & operation) { return std::holds_alternative<planning::SourceClientDelay>(operation.cost); };
+
     const auto append = [&](planning::PlannedOperation operation) {
         const auto id = runtime.next_node() + mutation.operations.size();
-        if (!mutation.operations.empty()) mutation.dependencies.push_back({ id - 1, id });
+        if (!mutation.operations.empty()) {
+            const bool client = client_delay(operation) || client_delay(mutation.operations.back());
+            mutation.dependencies.push_back({ id - 1, id, client ? graph::EdgeKind::ClientOrder : graph::EdgeKind::DataDependency });
+        }
+
         mutation.operations.push_back(std::move(operation));
         return id;
     };
-    const auto observed_cost = [&](std::size_t index, std::size_t request, std::size_t iteration, const char * port) {
-        planning::PlannedOperation operation{ 0, std::cref(source.cost_observations[index].work) };
+
+    const auto frontend = [&](std::size_t index, std::size_t request) {
+        const auto & observation = source.cost_observations[index];
+        planning::PlannedOperation operation{ 0, std::cref(observation.work) };
+
+        // Caller work and waiting share a source interval. Preserve its full
+        // duration without claiming exclusive use of the forward resource.
+        operation.delay = true;
         operation.source_cost = index;
-        operation.position = planning::OperationPosition{ request, iteration, 0, port };
-        return append(std::move(operation));
+        operation.position = planning::OperationPosition{ request, observation.iteration, observation.participant, observation.port };
+        append(std::move(operation));
     };
+
     requests_.resize(source.requests.size());
     std::size_t batch_index = 0;
     for (std::size_t id = 0; id < source.requests.size(); ++id) {
@@ -154,24 +182,19 @@ void Program::start(planning::ProgramRuntime & runtime) {
             0,
             planning::SourceClientDelay{ id, planning::ClientInterval::Ingress }
         });
+
         while (batch_index < input_.batches.size() && input_.batches[batch_index].request == source.requests[id].identity) {
             const auto & batch = input_.batches[batch_index++];
-            observed_cost(batch.frontend_cost, id, batch.iteration, "frontend");
-            const auto & original = source.cost_observations[batch.source_cost].work;
-            const auto phase = original.kind.operation.substr(8);
-            work_.push_back(forward_work(phase,
-                                         batch.layers,
-                                         static_cast<std::size_t>(original.features.at("query_tokens")),
-                                         static_cast<std::size_t>(original.features.at("context_tokens")),
-                                         target_.resident_experts,
-                                         target_.cpu_threads,
-                                         target_.numa_pools));
+            frontend(batch.frontend_cost, id);
+
+            work_.push_back(batch.forward_work(target_.resident_experts, target_.cpu_threads, target_.numa_pools, input_.expert_blocks));
             planning::PlannedOperation operation{ 0, std::cref(work_.back()) };
             operation.source_cost = batch.source_cost;
             operation.position = planning::OperationPosition{ id, batch.iteration, 0, "forward" };
             append(std::move(operation));
         }
-        observed_cost(input_.request_tails[id], id, 0, "frontend_tail");
+
+        frontend(input_.request_tails[id], id);
         append({
             0,
             planning::SourceClientDelay{ id, planning::ClientInterval::Egress }

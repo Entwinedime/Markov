@@ -16,6 +16,7 @@ namespace markov::commands {
 const std::string & cost_status_name(trace_graph::cost::Status status);
 const std::string & cost_coverage_name(trace_graph::cost::Coverage coverage);
 nlohmann::json work_json(const trace_graph::planning::Work & work);
+nlohmann::json extrapolation_report(const trace_graph::cost::Models & models, const trace_graph::cost::Extrapolation & outside);
 
 // Work coverage is independent of source replay and target evaluation. A ready
 // response is an operation cost, not evidence of structural or E2E accuracy.

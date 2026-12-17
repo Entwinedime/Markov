@@ -1,12 +1,19 @@
 #include "markov/commands/trajectory.hpp"
 #include "markov/commands/costs.hpp"
+#include "markov/trace_graph/simulation/critical_path.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace markov::commands {
@@ -14,6 +21,7 @@ namespace {
 
 using namespace trace_graph;
 using Json = nlohmann::json;
+using Clock = std::chrono::steady_clock;
 
 const std::map<graph::NodeKind, std::string> node_kinds{
     {  graph::NodeKind::Service,  "service" },
@@ -40,9 +48,144 @@ std::string work_name(const Json & node) {
     return work.at("operation").get<std::string>() + ":" + work.at("implementation").get<std::string>() + ":" + work.at("timing_scope").get<std::string>();
 }
 
-} // namespace
+Json dependencies(simulation::DependencyMask mask) {
+    auto names = Json::array();
+    for (const auto & [kind, name] : edge_kinds)
+        if (mask & simulation::dependency_bit(kind)) names.push_back(name);
+    return names;
+}
 
-nlohmann::json generated_graph_report(const simulation::ProgramResult & result) {
+Json stage_report(const simulation::StageTime & stage) {
+    return {
+        {       "operation",                      stage.name.operation },
+        {  "implementation",                 stage.name.implementation },
+        {    "timing_scope",                   stage.name.timing_scope },
+        {           "count",                               stage.count },
+        {  "critical_count",                      stage.critical_count },
+        {     "critical_ns",                         stage.critical_ns },
+        { "interval_sum_ns",                     stage.interval_sum_ns },
+        {     "off_path_ns", stage.interval_sum_ns - stage.critical_ns },
+        {    "dependencies",          dependencies(stage.dependencies) }
+    };
+}
+
+Json longest_report(const simulation::PathSummary & summary, std::span<const simulation::PathStep> steps, const Json & requests) {
+    if (!summary.longest) return nullptr;
+
+    const auto describe = [&](std::optional<graph::NodeId> id) -> Json {
+        if (!id) return nullptr;
+
+        const auto & step = steps[*id];
+        const auto & name = summary.stages[step.stage].name;
+        const auto & [request, iteration, participant, port] = step.position;
+        return {
+            {           "node",                                                                                step.node },
+            {      "operation",                                                                           name.operation },
+            { "implementation",                                                                      name.implementation },
+            {   "timing_scope",                                                                        name.timing_scope },
+            {       "resource",                                                                            step.resource },
+            {        "request",                                                 request ? Json(*request) : Json(nullptr) },
+            {     "request_id", request && *request < requests.size() ? requests[*request].at("request") : Json(nullptr) },
+            {      "iteration",                                             iteration ? Json(*iteration) : Json(nullptr) },
+            {    "participant",                                         participant ? Json(*participant) : Json(nullptr) },
+            {           "port",                                                port.empty() ? Json(nullptr) : Json(port) }
+        };
+    };
+    const auto & step = steps[*summary.longest];
+    auto report = describe(summary.longest);
+    report["duration_ns"] = summary.overlap(step);
+    report["start_ns"] = std::max(step.start_ns, summary.begin_ns);
+    report["end_ns"] = std::min(step.end_ns, summary.end_ns);
+    report["dependencies"] = dependencies(step.dependencies);
+    report["predecessor"] = describe(step.predecessor);
+    report["alternative"] = describe(step.alternative);
+    return report;
+}
+
+void attach_bottlenecks(Json & report, const simulation::CriticalPath & path, graph::Time begin_ns, graph::NodeId response) {
+    const bool details = report.contains("execution_graph");
+    const auto summary = path.summarize(begin_ns, response, details);
+    const auto formal_ns = summary.end_ns - begin_ns;
+    const auto steps = path.steps();
+
+    std::vector<const simulation::StageTime *> ranked;
+    for (const auto & stage : summary.stages)
+        if (stage.count) ranked.push_back(&stage);
+    std::ranges::sort(ranked, [](const auto * a, const auto * b) {
+        const auto first = std::tie(a->critical_ns, a->interval_sum_ns), second = std::tie(b->critical_ns, b->interval_sum_ns);
+        if (first != second) return first > second;
+        return std::tie(a->name.operation, a->name.implementation, a->name.timing_scope)
+               < std::tie(b->name.operation, b->name.implementation, b->name.timing_scope);
+    });
+
+    Json suggestion = nullptr;
+    auto stages = Json::array();
+    simulation::StageTime rest{
+        { "other", {}, {} }
+    };
+    for (const auto * stage : ranked) {
+        const auto & name = stage->name;
+        if (suggestion.is_null() && stage->critical_ns && name.scalable) {
+            const auto label = std::string(name.operation) + ":" + std::string(name.implementation) + ":" + std::string(name.timing_scope);
+            suggestion = {
+                {   "name", label },
+                { "factor",   0.9 }
+            };
+        }
+        if (stages.size() < 6) stages.push_back(stage_report(*stage));
+        else {
+            rest.count += stage->count;
+            rest.critical_count += stage->critical_count;
+            rest.critical_ns += stage->critical_ns;
+            rest.interval_sum_ns += stage->interval_sum_ns;
+            rest.dependencies |= stage->dependencies;
+        }
+    }
+    if (rest.count) stages.push_back(stage_report(rest));
+
+    report["bottlenecks"] = {
+        { "status", summary.attributed_ns == formal_ns ? "complete" : "partial" },
+        { "formal_ns", formal_ns },
+        { "attributed_ns", summary.attributed_ns },
+        { "unexplained_ns", formal_ns - summary.attributed_ns },
+        { "tail_ns", summary.tail_ns },
+        { "tied_joins", summary.tied_joins },
+        { "stages", std::move(stages) },
+        { "longest", longest_report(summary, steps, report.at("requests")) },
+        { "suggested_scale", std::move(suggestion) },
+        { "qualification", "One path through tied predecessors. Intervals can overlap. Configuration changes require a new prediction." }
+    };
+    if (!details) return;
+
+    auto all = Json::array(), chain = Json::array();
+    for (const auto * stage : ranked) all.push_back(stage_report(*stage));
+    for (const auto id : summary.path) {
+        const auto & step = steps[id];
+        auto alternatives = Json::array();
+        if (step.alternative) {
+            for (const auto & [source, mask] : path.alternatives(id))
+                alternatives.push_back({
+                    {         "node", steps[source].node },
+                    { "dependencies", dependencies(mask) }
+                });
+        }
+        chain.push_back({
+            { "node", step.node },
+            { "start_ns", std::max(step.start_ns, summary.begin_ns) },
+            { "end_ns", std::min(step.end_ns, summary.end_ns) },
+            { "duration_ns", summary.overlap(step) },
+            { "predecessor", step.predecessor ? Json(steps[*step.predecessor].node) : Json(nullptr) },
+            { "alternatives", std::move(alternatives) },
+            { "dependencies", dependencies(step.dependencies) }
+        });
+    }
+    report["execution_graph"]["critical_path"] = {
+        { "stages",   std::move(all) },
+        {  "steps", std::move(chain) }
+    };
+}
+
+Json generated_graph_report(const simulation::ProgramResult & result) {
     const auto & snapshot = *result.graph;
     const auto & graph = snapshot.graph;
     auto nodes = Json::array();
@@ -76,7 +219,7 @@ nlohmann::json generated_graph_report(const simulation::ProgramResult & result) 
         }
         if (!evidence.work)
             node["origin"] = {
-                { "type", "boundary" }
+                { "type", node.at("kind") == "service" ? "bandwidth_reservation" : "boundary" }
             };
         else if (const auto * work = std::get_if<planning::Work>(&*evidence.work)) {
             node["origin"] = {
@@ -124,6 +267,47 @@ nlohmann::json generated_graph_report(const simulation::ProgramResult & result) 
         { "qualification",
          "Fixed executed path; callback releases, relative deadlines and observed resource order retained. Timing branches are not regenerated." }
     };
+}
+
+void append_recorded_step(simulation::CriticalPath & path, const Json & node) {
+    simulation::PathPosition position{};
+    if (node.contains("position")) {
+        const auto & address = node.at("position");
+        if (!address.at("request").is_null()) position.request = nonnegative(address.at("request"));
+        position.iteration = nonnegative(address.at("iteration"));
+        if (!address.at("participant").is_null()) position.participant = nonnegative(address.at("participant"));
+        position.port = address.at("port").get_ref<const std::string &>();
+    }
+
+    const auto & work = node.at("work");
+    if (!work.is_null()) {
+        path.append({ work.at("operation").get_ref<const std::string &>(),
+                      work.at("implementation").get_ref<const std::string &>(),
+                      work.at("timing_scope").get_ref<const std::string &>(),
+                      true },
+                    position);
+        return;
+    }
+    const auto & origin = node.at("origin");
+    const auto & type = origin.at("type").get_ref<const std::string &>();
+    if (type == "source_client") position.request = nonnegative(origin.at("request"));
+    const auto & scope = type == "source_client" ? origin.at("interval") : node.at("kind");
+    path.append({ type, {}, scope.get_ref<const std::string &>() }, position);
+}
+
+} // namespace
+
+void attach_trajectory(nlohmann::json & cell, const simulation::ProgramResult & result, graph::NodeId response) {
+    if (result.graph) cell["execution_graph"] = generated_graph_report(result);
+    if (!result.critical) return;
+
+    // Both framework adapters require all formal requests to follow warmup.
+    const auto begin = Clock::now();
+    const auto & requests = cell.at("requests");
+    const auto first = std::ranges::find_if(requests, [](const Json & request) { return request.at("formal").get<bool>(); });
+    if (first == requests.end()) return;
+    attach_bottlenecks(cell, *result.critical, first->at("start_ns").get<graph::Time>(), response);
+    cell["bottleneck_analysis_sec"] = result.attribution_sec + std::chrono::duration<double>(Clock::now() - begin).count();
 }
 
 nlohmann::json trajectory_replay_report(const adapters::PreparedReplay & input) {
@@ -186,6 +370,7 @@ nlohmann::json trajectory_replay_report(const adapters::PreparedReplay & input) 
     }
     auto requests = Json::array();
     std::optional<graph::Time> formal_begin, formal_end;
+    std::optional<graph::NodeId> response;
     for (const auto & request : selected.cell.at("requests")) {
         const auto start = static_cast<std::size_t>(nonnegative(request.at("start_node")));
         const auto end = static_cast<std::size_t>(nonnegative(request.at("response_node")));
@@ -194,6 +379,7 @@ nlohmann::json trajectory_replay_report(const adapters::PreparedReplay & input) 
         if (request.at("formal").get<bool>()) {
             if (!formal_begin) formal_begin = begin_ns;
             formal_end = end_ns;
+            response = end;
         }
         requests.push_back({
             {     "request",                                                                    request.at("request") },
@@ -211,7 +397,7 @@ nlohmann::json trajectory_replay_report(const adapters::PreparedReplay & input) 
             {        "factor", input.node_scale[id].factor },
             { "matched_nodes",       scaling.matched()[id] }
         });
-    return {
+    Json report{
         {                       "status",                                                                                                                "completed" },
         {                   "prediction",                                                                                               selected.prediction.string() },
         {                       "target",                                                                                                   selected.cell.at("name") },
@@ -227,6 +413,18 @@ nlohmann::json trajectory_replay_report(const adapters::PreparedReplay & input) 
         {            "formal_replay_sec",                                     formal_begin && formal_end ? Json((*formal_end - *formal_begin) / 1e9) : Json(nullptr) },
         {                "qualification", "Recorded target path with explicit costs; no target-trace matching, branch regeneration or normal accuracy qualification" }
     };
+    if (response) {
+        const auto begin = Clock::now();
+        simulation::CriticalPath path;
+        for (graph::NodeId id = 0; id < nodes.size(); ++id) {
+            append_recorded_step(path, nodes[id]);
+            path.observe(id, graph.nodes()[id].resource, result.starts_ns[id], result.completions_ns[id]);
+        }
+        for (const auto & edge : graph.edges()) path.connect(edge);
+        attach_bottlenecks(report, path, *formal_begin, *response);
+        report["bottleneck_analysis_sec"] = std::chrono::duration<double>(Clock::now() - begin).count();
+    }
+    return report;
 }
 
 } // namespace markov::commands

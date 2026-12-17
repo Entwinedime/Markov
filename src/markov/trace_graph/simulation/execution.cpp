@@ -1,4 +1,5 @@
 #include "markov/trace_graph/simulation/execution.hpp"
+#include "markov/trace_graph/simulation/critical_path.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -100,7 +101,7 @@ void Execution::record_edge(graph::Edge edge) {
 std::size_t Execution::schedule_at(graph::Time time_ns, Component owner, Action action) {
     if (time_ns < now_ns_) throw std::runtime_error("Cannot schedule an action before the execution clock");
     const auto id = timers_.size();
-    timers_.push_back({ owner, action, true, false, time_ns - now_ns_, creation_causes_ ? current_event_ : std::nullopt });
+    timers_.push_back({ owner, action, true, false, time_ns - now_ns_, time_ns, creation_causes_ ? current_event_ : std::nullopt });
     scheduled_.push({ time_ns, ScheduledKind::Timer, id });
     return id;
 }
@@ -227,39 +228,50 @@ void Execution::run() {
 
 ExecutionResult Execution::take_result() { return std::move(result_); }
 
-GeneratedGraph Execution::generated_graph() const {
+void Execution::describe_generated(GeneratedGraph * output, CriticalPath * path) const {
     if (!creation_causes_) throw std::runtime_error("Generated graph recording was not enabled");
 
-    GeneratedGraph output;
-    output.operation_nodes.resize(owned_.size());
-    output.timer_nodes.resize(timers_.size());
+    if (output) {
+        output->operation_nodes.resize(owned_.size());
+        output->timer_nodes.resize(timers_.size());
+    }
     for (graph::NodeId id = 0; id < owned_.size(); ++id) {
         if (result_.states[id] == OperationState::Cancelled) continue;
         if (result_.states[id] != OperationState::Complete) throw std::runtime_error("Cannot freeze an unfinished generated path");
 
-        output.operation_nodes[id] = output.graph.append(owned_[id].operation.node);
+        const auto & operation = owned_[id].operation.node;
+        if (path) path->observe(id, operation.resource, result_.starts_ns[id], result_.completions_ns[id]);
+        if (output) output->operation_nodes[id] = output->graph.append(operation);
     }
-    for (std::size_t id = 0; id < timers_.size(); ++id) {
-        if (timers_[id].fired) output.timer_nodes[id] = output.graph.append({ timers_[id].delay_ns, 0, graph::NodeKind::Delay });
-    }
-    const auto cause_node = [&](const Event & event) {
-        return (event.origin == EventOrigin::Completion ? output.operation_nodes[event.identity] : output.timer_nodes[event.identity]).value();
-    };
-    for (graph::NodeId id = 0; id < owned_.size(); ++id) {
-        if (!output.operation_nodes[id]) continue;
 
-        const auto node = *output.operation_nodes[id];
-        for (const auto & edge : owned_[id].successors) {
-            if (output.operation_nodes[edge.to]) output.graph.connect(node, *output.operation_nodes[edge.to], edge.kind);
-        }
-        if (const auto & cause = (*creation_causes_)[id]) output.graph.connect(cause_node(*cause), node, graph::EdgeKind::Submission);
+    // Timer IDs occupy their own range after the submitted operations.
+    // Summary and full export skip the same cancelled timer slots.
+    for (std::size_t id = 0; id < timers_.size(); ++id) {
+        const auto & timer = timers_[id];
+        if (path) path->append({ "relative_deadline", {}, "delay" });
+        if (!timer.fired) continue;
+
+        if (path) path->observe(owned_.size() + id, 0, timer.deadline_ns - timer.delay_ns, timer.deadline_ns);
+        if (output) output->timer_nodes[id] = output->graph.append({ timer.delay_ns, 0, graph::NodeKind::Delay });
+    }
+
+    const auto compact = [&](graph::NodeId id) { return (id < owned_.size() ? output->operation_nodes[id] : output->timer_nodes[id - owned_.size()]).value(); };
+    const auto connect = [&](graph::Edge edge) {
+        if (path) path->connect(edge, output != nullptr);
+        if (output) output->graph.connect(compact(edge.from), compact(edge.to), edge.kind);
+    };
+    const auto cause_node = [&](const Event & event) { return event.origin == EventOrigin::Completion ? event.identity : owned_.size() + event.identity; };
+    for (graph::NodeId id = 0; id < owned_.size(); ++id) {
+        if (result_.states[id] == OperationState::Cancelled) continue;
+
+        for (const auto & edge : owned_[id].successors)
+            if (result_.states[edge.to] != OperationState::Cancelled) connect(edge);
+        if (const auto & cause = (*creation_causes_)[id]) connect({ cause_node(*cause), id, graph::EdgeKind::Submission });
     }
     for (std::size_t id = 0; id < timers_.size(); ++id) {
-        if (output.timer_nodes[id] && timers_[id].cause)
-            output.graph.connect(cause_node(*timers_[id].cause), *output.timer_nodes[id], graph::EdgeKind::Submission);
+        if (timers_[id].fired && timers_[id].cause) connect({ cause_node(*timers_[id].cause), owned_.size() + id, graph::EdgeKind::Submission });
     }
-    output.graph.finalize();
-    return output;
+    if (output) output->graph.finalize();
 }
 
 } // namespace markov::trace_graph::simulation

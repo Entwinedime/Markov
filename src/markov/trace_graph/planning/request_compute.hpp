@@ -40,6 +40,7 @@ struct ComputeStats {
     };
     std::size_t collective_services = 0, participant_arrivals = 0;
     std::size_t compute_calls = 0, compute_services = 0;
+    bool new_preparation = false;
     std::size_t native_operations = 0, dispatch_delays = 0, source_cpu_gaps = 0;
     std::map<std::string, Preparation> preparations;
     std::vector<FramePorts> frames;

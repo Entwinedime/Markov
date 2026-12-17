@@ -1,9 +1,11 @@
 #include "markov/commands/costs.hpp"
 #include "markov/trace_graph/cost/queries.hpp"
 
+#include <cstddef>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace markov::commands {
 
@@ -14,6 +16,28 @@ nlohmann::json work_json(const trace_graph::planning::Work & work) {
         {   "timing_scope",   work.kind.timing_scope },
         {       "features",            work.features }
     };
+}
+
+nlohmann::json extrapolation_report(const trace_graph::cost::Models & models, const trace_graph::cost::Extrapolation & outside) {
+    auto report = nlohmann::json::array();
+    for (const auto & [id, features] : outside) {
+        const auto & model = models.model(id);
+        auto ranges = nlohmann::json::object();
+        for (const auto & [name, requested] : features) {
+            const auto & sampled = model.ranges.at(name);
+            ranges[name] = {
+                { "sampled",     { sampled.lower, sampled.upper } },
+                { "outside", { requested.lower, requested.upper } }
+            };
+        }
+        report.push_back({
+            {      "operation",      model.kind.operation },
+            { "implementation", model.kind.implementation },
+            {   "timing_scope",   model.kind.timing_scope },
+            {       "features",         std::move(ranges) }
+        });
+    }
+    return report;
 }
 
 const std::string & cost_status_name(trace_graph::cost::Status status) {

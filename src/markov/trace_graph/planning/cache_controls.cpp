@@ -24,7 +24,7 @@ void CacheProgram::decline_load(ProgramRuntime & runtime, const CacheMatch & mat
     for (std::size_t rank = 0; rank < running_[request_].callers.size(); ++rank) {
         mutation.dependencies.push_back({ begin + mutation.operations.size(), done, graph::EdgeKind::DataDependency });
         PlannedOperation operation{ running_[request_].callers[rank], std::cref(failed) };
-        if (runtime.records_graph()) operation.position = OperationPosition{ request_, 0, rank, "load_failed" };
+        if (runtime.records_positions()) operation.position = OperationPosition{ request_, 0, rank, "load_failed" };
         mutation.operations.push_back(std::move(operation));
     }
     mutation.operations.push_back({ 0, Boundary{}, action(ActionKind::LoadFailed, request_) });

@@ -3,6 +3,7 @@
 #include "markov/adapters/source.hpp"
 #include "markov/trace_graph/planning/cache_program.hpp"
 
+#include <cstddef>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -32,6 +33,7 @@ struct PreparedPrediction {
     std::vector<PredictionTarget> targets;
     std::vector<trace_graph::cost::ScalingRule> node_scale;
     bool record_graph;
+    bool bottlenecks;
 };
 
 // Only declared base, workload and independent models enter prediction.

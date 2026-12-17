@@ -12,6 +12,7 @@ find_package(nlohmann_json REQUIRED)
 add_library(markov_graph
     src/markov/trace_graph/graph/graph.cpp
     src/markov/trace_graph/simulation/execution.cpp
+    src/markov/trace_graph/simulation/critical_path.cpp
 )
 target_include_directories(markov_graph PUBLIC src)
 target_compile_options(markov_graph PRIVATE -Wall -Wextra -Wpedantic)

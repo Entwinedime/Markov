@@ -2,10 +2,18 @@
 #include "markov/trace_graph/planning/cache_program.hpp"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace markov::adapters::sglang {
 namespace {
@@ -277,7 +285,8 @@ PreparedPrediction prepare_prediction(const Json & raw, trace_graph::source::Pro
              initial == "empty" ? trace_graph::planning::KernelCacheInitial::Empty : trace_graph::planning::KernelCacheInitial::Prepared,
              std::move(targets),
              std::move(scaling),
-             raw.value("record_graph", false) };
+             raw.value("record_graph", false),
+             raw.value("bottlenecks", true) };
 }
 
 } // namespace markov::adapters::sglang

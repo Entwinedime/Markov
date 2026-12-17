@@ -1,22 +1,52 @@
 #include "markov/trace_graph/simulation/program_execution.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <map>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace markov::trace_graph::simulation {
+namespace {
+
+void append_description(CriticalPath & path, const planning::PlannedOperation & operation) {
+    PathPosition position{};
+    if (const auto & address = operation.position) position = { address->request, address->iteration, address->participant, address->port };
+
+    if (const auto * work = std::get_if<std::reference_wrapper<const planning::Work>>(&operation.cost)) {
+        const auto & kind = work->get().kind;
+        path.append({ kind.operation, kind.implementation, kind.timing_scope, true }, position);
+    }
+    else if (const auto * client = std::get_if<planning::SourceClientDelay>(&operation.cost)) {
+        position.request = client->request;
+        path.append({ "source_client", {}, planning::client_interval_name(client->interval) }, position);
+    }
+    else if (std::holds_alternative<planning::SourceCpuGap>(operation.cost)) path.append({ "source_cpu", {}, "delay" }, position);
+    else if (std::holds_alternative<planning::SourceRegionGap>(operation.cost)) path.append({ "source_region", {}, "delay" }, position);
+    else if (operation.reservation) path.append({ "bandwidth_reservation", {}, "service" }, position);
+    else path.append({ "boundary", {}, "boundary" }, position);
+}
+
+} // namespace
 
 ProgramExecution::ProgramExecution(planning::Program & program, cost::Queries & costs, std::size_t resources, std::span<const cost::ScalingRule> scaling,
-                                   bool record_graph)
+                                   bool record_graph, bool bottlenecks)
     : program_(program),
       costs_(costs),
-      clock_(resources, *this, record_graph),
+      clock_(resources, *this, record_graph || bottlenecks),
       scaling_(scaling),
-      record_graph_(record_graph) {}
+      record_graph_(record_graph) {
+    if (bottlenecks) critical_.emplace();
+}
 
 std::optional<graph::NodeId> ProgramExecution::submit(planning::PlannedMutation mutation) {
     if (!gaps_.empty()) return std::nullopt;
@@ -32,6 +62,17 @@ std::optional<graph::NodeId> ProgramExecution::submit(planning::PlannedMutation 
             else if (operation.source_native_work) response = &costs_.query_source_work(work->get(), *operation.source_native_work, operation.resource);
             else if (operation.source_operation) response = &costs_.query_source(work->get(), *operation.source_operation, operation.resource);
             else response = &costs_.query(work->get());
+
+            // Keep the extent of extrapolation for this target, not a per-node trace.
+            if (response->duration_ns && response->coverage == cost::Coverage::Extrapolated) {
+                auto & outside = extrapolation_[*response->model];
+                for (const auto & name : response->affected_features) {
+                    const auto value = work->get().features.at(name);
+                    auto & range = outside.try_emplace(name, value, value).first->second;
+                    range.lower = std::min(range.lower, value);
+                    range.upper = std::max(range.upper, value);
+                }
+            }
         }
         else if (const auto * delay = std::get_if<planning::SourceRegionGap>(&operation.cost)) response = &costs_.query_region_gap(delay->interval);
         else if (const auto * client = std::get_if<planning::SourceClientDelay>(&operation.cost))
@@ -68,6 +109,7 @@ std::optional<graph::NodeId> ProgramExecution::submit(planning::PlannedMutation 
             operation.completion,
             operation.owner
         });
+        if (critical_) append_description(*critical_, operation);
         if (record_graph_)
             evidence.push_back({ response ? std::optional(describe()) : std::nullopt,
                                  response ? response->coverage : std::nullopt,
@@ -107,15 +149,25 @@ ProgramResult ProgramExecution::run() {
     if (gaps_.empty()) clock_.run();
     if (gaps_.empty() && !program_.complete()) throw std::runtime_error("No pending event can complete the generated program");
 
-    auto graph = record_graph_ && gaps_.empty() ? std::optional(clock_.generated_graph()) : std::nullopt;
+    std::optional<GeneratedGraph> graph;
+    double attribution_sec = 0;
+    if (records_positions() && gaps_.empty()) {
+        const auto begin = std::chrono::steady_clock::now();
+        if (record_graph_) graph.emplace();
+        clock_.describe_generated(graph ? &*graph : nullptr, critical_ ? &*critical_ : nullptr);
+        attribution_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+    }
     return {
         clock_.take_result(),
         std::move(gaps_),
         std::move(coverage_),
+        std::move(extrapolation_),
         { scaling_.matched().begin(), scaling_.matched().end() },
         std::move(graph),
         std::move(operations_),
-        work_finished_ns_.value_or(clock_.now_ns())
+        work_finished_ns_.value_or(clock_.now_ns()),
+        std::move(critical_),
+        attribution_sec
     };
 }
 

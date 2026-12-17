@@ -8,7 +8,7 @@
 namespace markov::trace_graph::planning {
 
 void RegionCompute::identify(ProgramRuntime & runtime, PlannedMutation & mutation, const Frame & frame, std::string_view port) const {
-    if (!runtime.records_graph()) return;
+    if (!runtime.records_positions()) return;
 
     const auto participant = frame.rank;
     for (auto & operation : mutation.operations) operation.position = OperationPosition{ request_, frame.group, participant, port };
@@ -141,7 +141,7 @@ void RegionCompute::begin_control(ProgramRuntime & runtime, std::size_t id, grap
         PlannedMutation mutation{ owner_,
                                   { { frame.caller, SourceRegionGap{ regions.control->before }, action(ActionKind::ControlEntered, id) } },
                                   { { cause, node, graph::EdgeKind::ResourceOrder } } };
-        if (runtime.records_graph()) mutation.operations.front().position = OperationPosition{ request_, frame.group, frame.rank, "before_control" };
+        if (runtime.records_positions()) mutation.operations.front().position = OperationPosition{ request_, frame.group, frame.rank, "before_control" };
         runtime.submit(std::move(mutation));
         return;
     }
@@ -157,7 +157,7 @@ void RegionCompute::begin_control(ProgramRuntime & runtime, std::size_t id, grap
         const auto gap = *source_.regions().frame(frame.description.source_frame).before_preparation;
         mutation.operations.front().cost = SourceRegionGap{ gap };
     }
-    if (runtime.records_graph()) mutation.operations.front().position = OperationPosition{ request_, frame.group, frame.rank, "before_prepare" };
+    if (runtime.records_positions()) mutation.operations.front().position = OperationPosition{ request_, frame.group, frame.rank, "before_prepare" };
     if (!runtime.submit(std::move(mutation))) return;
     if (frame.previous) ++stats_.source_cpu_gaps;
     for (const auto peer : groups_[frame.group]) prepare(runtime, peer);
@@ -224,7 +224,7 @@ void RegionCompute::enter_control(ProgramRuntime & runtime, std::size_t id, grap
             { { node, node + 1, graph::EdgeKind::ResourceOrder } }
         };
         for (const auto arrival : arrivals) mutation.dependencies.push_back({ arrival, node, graph::EdgeKind::DataDependency });
-        if (runtime.records_graph()) {
+        if (runtime.records_positions()) {
             const auto participant = target.rank;
             mutation.operations[0].position = OperationPosition{ request_, target.group, participant, "control_response" };
             mutation.operations[1].position = OperationPosition{ request_, target.group, participant, "after_control" };
@@ -267,6 +267,7 @@ void RegionCompute::prepare(ProgramRuntime & runtime, std::size_t id) {
         preparations.insert(preparations.end(), planned.specializations.begin(), planned.specializations.end());
     }
     frame.features = preparation_.enter(frame.caller, frame.phase, frame.description.input, preparations);
+    stats_.new_preparation |= frame.features.at("first_phase") != 0 || frame.features.at("new_preparations") != 0;
     const auto phase = frame.phase == Phase::Prefill ? "prefill" : "decode";
     const auto work = [&](std::string role, std::string scope) {
         return Work{
@@ -357,7 +358,7 @@ void RegionCompute::run_frame(ProgramRuntime & runtime, std::size_t id, graph::N
         // Charge event submission on the caller; load readiness is already a dependency.
         auto & submitted = mutation.operations.back();
         submitted.cost = std::cref(*frame.description.load_consumer);
-        if (runtime.records_graph()) submitted.position->port = "load_consumer";
+        if (runtime.records_positions()) submitted.position->port = "load_consumer";
     }
     runtime.submit(std::move(mutation));
 }
@@ -375,7 +376,7 @@ void RegionCompute::launch_frame(ProgramRuntime & runtime, std::size_t id, graph
     };
     if (frame.previous) mutation.dependencies.push_back({ *stats_.frames[*frame.previous].completed, node, graph::EdgeKind::DataDependency });
     if (frame.data_ready) mutation.dependencies.push_back({ *frame.data_ready, node, graph::EdgeKind::DataDependency });
-    if (runtime.records_graph()) mutation.operations.front().position = OperationPosition{ request_, frame.group, frame.rank, "batch" };
+    if (runtime.records_positions()) mutation.operations.front().position = OperationPosition{ request_, frame.group, frame.rank, "batch" };
     if (runtime.submit(std::move(mutation))) {
         stats_.frames[id].completed = node;
         ++stats_.compute_calls;

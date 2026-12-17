@@ -3,6 +3,7 @@
 #include "markov/trace_graph/graph/graph.hpp"
 #include "markov/trace_graph/simulation/events.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -15,6 +16,7 @@
 namespace markov::trace_graph::simulation {
 
 class Execution;
+class CriticalPath;
 
 class EventReceiver {
 public:
@@ -70,9 +72,9 @@ public:
     const ExecutionResult & result() const { return result_; }
     ExecutionResult take_result();
 
-    // Freeze the completed generated path, including callback releases and
-    // fired relative deadlines. Cancelled work is absent, never zero cost.
-    GeneratedGraph generated_graph() const;
+    // Feed both optional outputs from the same observed order and callbacks.
+    // Cancelled work is absent, never zero cost.
+    void describe_generated(GeneratedGraph * output, CriticalPath * path) const;
 
 private:
     enum class ScheduledKind { Completion, Available, Timer };
@@ -98,6 +100,7 @@ private:
         bool active = true;
         bool fired = false;
         graph::Time delay_ns = 0;
+        graph::Time deadline_ns = 0;
         std::optional<Event> cause;
     };
 

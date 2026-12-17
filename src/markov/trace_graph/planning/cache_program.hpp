@@ -37,6 +37,8 @@ struct CacheBackend {
 
 struct CacheRequestResult {
     std::size_t device_hit_pages = 0, loaded_pages = 0, prefill_tokens = 0;
+    std::size_t peak_host_pages = 0, peak_device_pages = 0, host_written_rank_pages = 0;
+    bool new_preparation = false;
     std::size_t deferred_kv_pages = 0;
     std::size_t released_device_pages = 0;
     std::size_t query_index_copies = 0, query_operations = 0;
@@ -241,6 +243,7 @@ private:
     std::optional<graph::NodeId> client_pacing_;
     std::size_t request_ = 0;
     std::size_t backups_ = 0, loads_ = 0, device_evictions_ = 0, host_evicted_pages_ = 0;
+    std::size_t backed_up_pages_ = 0;
     std::size_t pending_queries_ = 0;
     RequestStage request_stage_ = RequestStage::BeforeStart;
     bool waiting_ = false;
