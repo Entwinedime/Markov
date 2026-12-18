@@ -223,6 +223,9 @@ function defaultPolicy(request) {
 
 function fill(request) {
     current = structuredClone(request);
+    $("action").value = "predict";
+    $("preview-result").hidden = true;
+    $("workload-summary").textContent = "";
     ["model", "platform", "framework", "runtime", "dtype"].forEach(
         (key) => ($(key).value = request.deployment[key]),
     );
@@ -325,8 +328,9 @@ function form() {
 }
 
 async function preview() {
-    const result = await api("/api/preview", form()),
-        box = $("preview-result");
+    const box = $("preview-result");
+    box.hidden = true;
+    const result = await api("/api/preview", form());
     box.hidden = false;
     box.replaceChildren();
     text(box, "h2", "准备预览");
@@ -334,18 +338,33 @@ async function preview() {
     text(
         box,
         "p",
-        `${size.requests} 个请求，其中 ${size.formal_requests} 个正式请求；输出 token 上限合计 ${size.output_token_limit}。`,
+        `${size.requests} 个请求，其中 ${size.formal_requests} 个正式请求。总输出上限 ${size.output_token_limit} 个 token。`,
     );
     const reuse = result.plan.base.reuse;
     text(
         box,
         "p",
         reuse.status === "matching_capture"
-            ? "已找到输入相同的 base，运行会复用。"
+            ? "已找到匹配的基准，运行会复用。"
             : reuse.status === "declared"
-              ? "使用声明的 base，运行时再核对源语义。"
-              : "需要准备 base；未完成任务会沿原账本恢复。",
+              ? "使用指定的基准，运行时核对执行条件。"
+              : "需要采集基准。继续任务会保留已用预算。",
     );
+    const { capture, device_requirements: devices, sampling_budget: sampling } = result.plan;
+    const budget = (label, item) => {
+        text(box, "p", `${label}累计上限为 ${item.starts} 次启动、${item.wall_sec} 秒、${item.requests} 个请求、${item.input_tokens} 个输入 token、${item.output_tokens} 个输出 token 和 ${item.retained_mib} MiB。`);
+    };
+    if (capture && (devices.base || devices.if_sampling))
+        text(box, "p", `声明的 NPU 为 ${capture.devices.join("、")}，容器最多用 ${capture.cpus} 核、${capture.memory_limit_gib} GiB 内存。`);
+    if (devices.base) budget(`基准采集需 ${devices.base} 张卡，`, capture.budget);
+    if (devices.if_sampling) {
+        budget("整组目标共享补采，", sampling);
+        if (devices.if_sampling > (capture?.devices.length || 0))
+            text(box, "p", `若最高并行度缺成本，补采需要 ${devices.if_sampling} 张卡。请补充采集配置或先导入相应独立数据。`, "notice");
+    }
+    if (!devices.base && !devices.if_sampling) text(box, "p", "仅运行离线预测，无需占用推理设备。");
+    if (sampling && !result.plan.maintained_selections.length && devices.if_sampling)
+        text(box, "p", "尚无已维护的性能库。执行时只为无法估计的工作补采，独立内存观测需另行准备。", "notice");
     result.plan.maintained_selections.forEach((item) =>
         text(
             box,

@@ -20,12 +20,15 @@ scripts/build.sh Release
 scripts/markov.sh plan --request configs/prediction.json
 ```
 
-两款模型的跨 TP 输入分别是 [Qwen3-8B](configs/qwen3_8b_prediction.json) 和 [Qwen3-32B](configs/qwen3_32b_prediction.json)，另有 [KT＋DeepSeek](configs/ktransformers_prediction.json)。Qwen 跨 TP 示例显式声明八张设备，分别从 TP1／TP2 预测到 TP4、TP8，并包含 HiCache 联合变化；可在面板导入，也可交给同一条 predict 命令。先根据实际卡组调整目标和设备，再填写模型路径与预算。
+两款模型的跨 TP 示例 [Qwen3-8B](configs/qwen3_8b_prediction.json) 和 [Qwen3-32B](configs/qwen3_32b_prediction.json) 分别从 TP1、TP2 出发，可同时改变 TP 与 HiCache。[KT＋DeepSeek](configs/ktransformers_prediction.json) 使用单卡，主要调整 CPU 线程数、线程池和每层驻留的专家数。相对路径以请求文件所在目录为起点。
 
-plan 只预览输入与准备动作，不启动设备。先按实际部署修改示例中的模型位置、镜像、设备和预算；
-预览不会核验这些资源能否真正启动。
-请求中的相对路径以请求文件目录为起点。
-设备任务使用宿主的 Docker、npu-smi 和 Linux flock；驱动与推理镜像须已准备好。
+| 手头已有的资料 | 怎样提交 |
+| --- | --- |
+| 基准和性能库 | 指向 `base.manifest`、匹配的请求集和 `performance.database`。只想离线使用时移除 `performance.sampling_budget` 和 `execution.capture`。 |
+| 性能库 | 填写 `base.configuration` 和 `execution.capture`，移除 `performance.sampling_budget`。只采集基准，其余配置离线预测。 |
+| 首次部署 | 另给独立库位置和 `performance.sampling_budget`。整组目标共用补采，超出支持范围会列出缺项。内存估计还需要[独立峰值观测](docs/design/user_contract.md#为预测准备内存依据)。 |
+
+采集需准备本机驱动、Docker、npu-smi、Linux flock 和适配的推理镜像。先核对 [SGLang 环境](docs/design/user_contract.md#sglang-输入分支观察) 或下文的 KT 部署步骤。把示例里的权重、专家文件、镜像、设备、输出目录和预算换成现场值，再运行 `plan`。预览会分别列出采集基准和补齐成本可能需要的卡数。Qwen 示例允许用到 8 张卡，实际需求取决于 TP 和已有数据。预览不占卡，设备空闲、权重完整性和服务能否装入仍要在运行时检查。
 
 本地浏览器面板使用同一条工作流，不需要安装前端依赖：
 
@@ -174,5 +177,4 @@ Python 的 workflow 组织正式任务，artifacts 定义输入，adapters 处�
 C++ 的 trace_graph 维护源依据、目标规则、成本查询与共同执行器。scripts 保持薄入口，examples 承担研究案例。
 C++ 头源在同职责目录，src 为 include 根；原生 SDK 桥在推理 Docker 编译，核心在 modeling Docker 编译。
 
-本仓库位于 /home/markov-rebuild，与老项目 /home/markov 独立；/home/markov-next 仅供只读参考。
-deprecated 只供历史对照，活动代码不调用。data 和 build 不提交；本项目重新采集数据，不复制或链接老项目资产。
+本项目独立构建、采集和维护性能库。`deprecated` 仅供历史对照。权重、原始会话、部署凭据、`data` 和 `build` 均不随源码交付。

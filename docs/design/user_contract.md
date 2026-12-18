@@ -4,6 +4,10 @@
 
 ## 完整预测
 
+先用 `scripts/markov.sh plan --request /path/to/request.json` 或面板的「预览准备」查看本次需要的资源。输出中的 `device_requirements.base` 是这次采集基准所需的卡数。已有匹配来源时为 0。`if_sampling` 是启用补采时，最宽的目标部署需要的卡数。预算按整组累计，目标依次使用同一设备集合，不把各个 TP 的卡数相加。只有离线预测时两者均为 0。预览不启动设备，也无法确认实际空闲和服务启动容量。
+
+导出的请求只在顶层写模型与平台，目标内保留并行度。若要换模型，检查权重路径、专家文件、分词后的输入和独立库。不同模型应提供自己的基准。载入新请求会清除上一次预览，导入搜索文件会同时恢复约束。
+
 ```bash
 scripts/markov.sh predict --request /path/to/request.json
 ```
@@ -388,11 +392,11 @@ tar --zstd -xf "$capture/trace/profiler_auxiliary.tar.zst" -C "$dest"
 
 ### SGLang 输入分支观察
 
-已有兼容的 SGLang 推理环境可安装输入探针；SGLANG_RUNTIME_IMAGE 指向该环境，不是纯 modeling 镜像：
+先准备与设备匹配、能独立运行模型的 SGLang 环境。将它的镜像名导出为 `SGLANG_RUNTIME_IMAGE` 后，以下命令在该环境上安装输入探针和原生采集桥。示例请求使用同一个镜像标签。若另行命名，同时修改 `execution.capture.image`。
 
 ```bash
 docker build --build-arg SGLANG_RUNTIME_IMAGE="$SGLANG_RUNTIME_IMAGE" \
-  -t markov-sglang:ubuntu22.04 -f docker/sglang/Dockerfile .
+  -t markov-rebuild-sglang:ubuntu22.04 -f docker/sglang/Dockerfile .
 ```
 
 昇腾环境还需核实原生算子。使用带批次确定性计算的 SGLang 时，镜像需有匹配芯片与 CANN 的 `batch_invariant` 算子包和对应的 `batch_invariant_ops` PyTorch 扩展。仅完成权重加载不能确认首次前向可用。

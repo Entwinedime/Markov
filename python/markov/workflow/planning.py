@@ -20,12 +20,11 @@ def plan_prediction(request: PredictionRequest) -> dict[str, Any]:
         request.base.manifest.stat()
     if request.models is not None:
         request.models.stat()
-    if request.database is not None and request.models is None and request.sampling_budget is None:
-        request.database.stat()
 
     base_preview = InferenceCapture(request, workload=workload).preview(workload)
+    sampling = request.models is None and request.sampling_budget is not None
     costs = []
-    if request.models is None and request.database is not None and request.database.is_file():
+    if request.models is None and request.database is not None and (not sampling or request.database.is_file()):
         store = PerformanceData(request.database, readonly=True)
         try:
             deployments = {target.deployment.tensor_parallel: target.deployment for target in request.targets}
@@ -41,13 +40,14 @@ def plan_prediction(request: PredictionRequest) -> dict[str, Any]:
         finally:
             store.close()
 
+    needs_base = base_preview["status"] not in ("declared", "matching_capture")
     preparation = []
-    if base_preview["status"] not in ("declared", "matching_capture"):
+    if needs_base:
         preparation.append("capture_or_reuse_base")
     if request.models is None:
         preparation.append(
             "prepare_shared_costs"
-            if request.sampling_budget is not None
+            if sampling
             else "export_maintained_models"
             if request.database is not None
             else "select_independent_cost_models"
@@ -58,7 +58,7 @@ def plan_prediction(request: PredictionRequest) -> dict[str, Any]:
         "deployment": asdict(request.deployment),
         "base": {
             "manifest": str(request.base.manifest) if request.base.manifest is not None else None,
-            "requires_preparation": base_preview["status"] not in ("declared", "matching_capture"),
+            "requires_preparation": needs_base,
             "detail": request.execution.capture.detail if request.execution.capture is not None else None,
             "reuse": base_preview,
         },
@@ -72,6 +72,10 @@ def plan_prediction(request: PredictionRequest) -> dict[str, Any]:
             else None,
         },
         "capture": asdict(request.execution.capture) if request.execution.capture is not None else None,
+        "device_requirements": {
+            "base": request.deployment.tensor_parallel if needs_base else 0,
+            "if_sampling": max(target.deployment.tensor_parallel for target in request.targets) if sampling else 0,
+        },
         "targets": [asdict(item) for item in request.targets],
         "models": str(request.models) if request.models is not None else None,
         "database": str(request.database) if request.database is not None else None,

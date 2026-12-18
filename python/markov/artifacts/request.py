@@ -238,7 +238,15 @@ class PredictionRequest:
             if self.base.manifest
             else {"configuration": self.base.configuration},
             "workload": str(self.workload),
-            "targets": [asdict(target) for target in self.targets],
+            # Only TP can vary across deployments. Keep model and platform editable in one place.
+            "targets": [
+                {
+                    "name": target.name,
+                    "configuration": target.configuration,
+                    "deployment": {"tensor_parallel": target.deployment.tensor_parallel},
+                }
+                for target in self.targets
+            ],
             "performance": {
                 **({"models": str(self.models)} if self.models else {}),
                 **({"database": str(self.database)} if self.database else {}),

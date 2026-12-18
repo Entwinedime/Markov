@@ -53,9 +53,7 @@ def select_models(
         raise ValueError("Prediction needs performance.models or a maintained performance.database")
     if allow_create:
         database.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        database.stat()
-    store = PerformanceData(database, readonly=database.exists())
+    store = PerformanceData(database, readonly=not allow_create or database.exists())
     try:
         selected = store.selected_models(asdict(deployment))
     finally:

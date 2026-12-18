@@ -58,6 +58,11 @@ def encoded(value):
 
 class PerformanceData:
     def __init__(self, path: Path, readonly: bool = False):
+        if readonly and not path.is_file():
+            raise ValueError(
+                f"Performance database not found: {path}. Import independent measurements with maintain "
+                "or set performance.sampling_budget and execution.capture to prepare missing costs."
+            )
         self.connection = (
             sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) if readonly else sqlite3.connect(path)
         )

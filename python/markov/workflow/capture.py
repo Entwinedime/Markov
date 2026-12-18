@@ -60,12 +60,7 @@ class InferenceCapture:
                 raise ValueError("Recapture needs base.configuration instead of an existing manifest")
             self.request.base.manifest.stat()
             return {"status": "reused", "manifest": str(self.request.base.manifest)}
-        if self.settings is None:
-            raise ValueError("Inference capture needs execution.capture with a runtime image, devices and budget")
-        if self.request.deployment.runtime != "ascend":
-            raise ValueError("Inference capture currently supports the Ascend runtime")
-        if len(self.settings.devices) != self.request.deployment.tensor_parallel:
-            raise ValueError("Single-host capture needs at least one declared device per tensor-parallel rank")
+        self.check_devices()
         workload = self.workload if self.workload is not None else Workload.load(self.request.workload)
         server = adapter.server_arguments(
             self.request.deployment, self.request.base.configuration, calibration=self.calibration
@@ -132,9 +127,22 @@ class InferenceCapture:
             raise ValueError("This output belongs to different capture inputs; use a new output or explicit recapture")
         artifact.stat()
 
+    def check_devices(self) -> None:
+        if self.settings is None:
+            raise ValueError("Set execution.capture with an image, devices and budget or supply base.manifest")
+        if self.request.deployment.runtime != "ascend":
+            raise ValueError("Inference capture currently supports the Ascend runtime")
+        tp = self.request.deployment.tensor_parallel
+        if len(self.settings.devices) < tp:
+            raise ValueError(
+                f"TP{tp} base needs {tp} devices, got {len(self.settings.devices)}. "
+                "Extend execution.capture.devices or supply a matching base.manifest"
+            )
+
     def preview(self, workload: Workload) -> dict:
         if self.request.base.manifest is not None:
             return {"status": "declared", "manifest": str(self.request.base.manifest)}
+        self.check_devices()
         adapter = capture_adapter(self.request.deployment.framework)
         server = adapter.server_arguments(
             self.request.deployment, self.request.base.configuration, calibration=self.calibration

@@ -23,7 +23,8 @@ def auxiliary_mounts(configuration):
     template = Path(configuration["kt_weight_path"])
     if not template.is_absolute() or "{layer_idx}" not in template.name:
         raise ValueError("kt_weight_path must be an absolute GGUF path with {layer_idx} in its filename")
-    template.parent.stat()
+    if not template.parent.is_dir():
+        raise ValueError(f"Set kt_weight_path to the local GGUF files. Directory not found: {template.parent}")
     return ((template.parent, "/experts", False),)
 
 
