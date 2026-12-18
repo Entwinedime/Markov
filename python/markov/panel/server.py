@@ -91,8 +91,9 @@ def result_csv(rows: list[dict]) -> bytes:
 
 
 class Panel(HTTPServer):
-    def __init__(self, directory: Path, port: int):
+    def __init__(self, directory: Path, port: int, pool: Path | None):
         self.tasks = Tasks(directory)
+        self.pool = pool
         self.token = secrets.token_urlsafe(32)
         super().__init__(("127.0.0.1", port), Handler)
         self.origin = f"http://127.0.0.1:{self.server_port}"
@@ -194,21 +195,25 @@ class Handler(BaseHTTPRequestHandler):
             self.send({"error": str(error)}, 400)
 
     def get(self, route: str):
-        if route in ("/", "/panel.js", "/results.js", "/panel.css"):
+        if route in ("/", "/panel.js", "/results.js", "/scenarios.js", "/panel.css"):
             name, kind = {
                 "/": ("index.html", "text/html"),
                 "/panel.js": ("panel.js", "text/javascript"),
                 "/results.js": ("results.js", "text/javascript"),
+                "/scenarios.js": ("scenarios.js", "text/javascript"),
                 "/panel.css": ("panel.css", "text/css"),
             }[route]
             self.send((ASSETS / name).read_bytes(), content_type=kind + "; charset=utf-8")
         elif route == "/favicon.ico":
             self.send(b"", 204, "image/x-icon")
+        elif route == "/api/pool" and self.server.pool:
+            self.download(self.server.pool)
         elif route == "/api/bootstrap":
             self.send(
                 {
                     "token": self.server.token,
                     "directory": str(self.server.tasks.directory),
+                    "has_pool": self.server.pool is not None,
                     "templates": {
                         "sglang": PredictionRequest.load(ROOT / "configs/prediction.json").document(),
                         "ktransformers": PredictionRequest.load(
@@ -310,11 +315,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send({"error": "Not found"}, 404)
 
 
-def serve(directory: Path, port: int) -> None:
+def serve(directory: Path, port: int, pool: Path | None = None) -> None:
     if not 0 <= port <= 65535:
         raise ValueError("Panel port must be between 0 and 65535")
+    if pool is not None and not pool.is_file():
+        raise ValueError(f"Scenario pool file does not exist: {pool}")
     directory.mkdir(parents=True, exist_ok=True)
-    with task_lock(directory / "panel.lock"), Panel(directory, port) as server:
+    with task_lock(directory / "panel.lock"), Panel(directory, port, pool) as server:
         print(f"Markov panel: {server.origin} (local user only)", flush=True)
         try:
             server.serve_forever(poll_interval=0.5)

@@ -12,7 +12,7 @@ base trace → 源语义区域 → target 工作、依赖与条件程序 ─┐
 
 ## 怎样运行
 
-先构建不需要设备的 modeling 环境和程序：
+宿主机使用 Python 3.10 或以上版本。若默认版本较早，可先设置 `export MARKOV_PYTHON=python3.11`，运行示例时也使用相同的解释器。先构建无需设备的 modeling 环境和程序。
 
 ```bash
 docker build -t markov-modeling:ubuntu24.04 -f docker/modeling/Dockerfile .
@@ -37,7 +37,9 @@ scripts/markov.sh panel --directory data/panel --port 8765
 同一目录会保留任务记录；关闭网页或重启面板服务不会重启正在运行的任务。
 远程机器可通过同端口的 SSH 转发访问，服务本身只监听本机。
 
-同一个请求可以采集 base 并预测，重复运行会复用相同输入的 base：
+已有实验可以放进 [Markov 推理场景池](docs/design/user_contract.md#markov-推理场景池)。启动面板时加 `--pool data/catalog/pool.json`，即可按模型、请求和配置筛选，查看同一目标从不同基准出发的结果，或选中一组配置重新预测。普通预测不需要实测记录。
+
+同一个请求可以采集 base 并预测，重复运行会复用相同输入的 base。
 
 ```bash
 scripts/markov.sh predict --request /path/to/request.json
@@ -77,7 +79,7 @@ predict 从数据库导出本组的只读选择，用户无需手拼模型文件
 要准备峰值预测，另取小型独立请求，设置 `execution.capture.observe_memory=true` 后运行 `calibrate`，通过 `maintain` 只导入观测。计时校准保持关闭。详细步骤见[准备内存依据](docs/design/user_contract.md#为预测准备内存依据)。
 核对实际占用时在 `measure` 请求里打开同一开关，用新目录单独采集。正常计时使用关闭开关的测量。
 同一正式窗口的主机进程组和每张卡的峰值见 [外部观测说明](docs/design/user_contract.md#推理服务内存观测)。默认关闭。
-批量研究例子在 [HiCache 矩阵](examples/hicache_matrix/README.md)：声明原始 60 和完整 186 cross，复用正式接口，失败与缺成本保留。
+[批量实验示例](examples/hicache_matrix/README.md)演示了如何在同一组请求上交叉比较配置，重用采集并保留失败与成本缺项。
 这些数字是实验布局，当前实际完成范围以运行结果为准。
 有限候选可用 `scripts/markov.sh search --request /path/to/search.json`，在完整预测上按资源配额和声明报价选择。
 [HiCache 搜索例子](examples/hicache_search/README.md)负责组合参数与独立正常确认；回访和低复用场景已运行有限实例，完整精度与真实全空间排名仍未认证。

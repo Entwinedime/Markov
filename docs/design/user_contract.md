@@ -305,13 +305,49 @@ PYTHONPATH=python python3 examples/serving/compare.py --prediction "$report" --t
   --normal "$clean" --observed "$observed"
 ```
 
-多格复查使用[汇总示例](../../examples/serving/report.py)。CSV 每行是一份预测，`panel` 和 `line` 是实验组和模型名称，`target` 对应报告里的目标名。`prediction_report` 填预测报告路径，`normal_observations` 填干净计时路径的 JSON 数组。需要内存评分时加一列 `observation`，每行填写单独采样的正常记录路径。相对路径从命令当前目录解析。
+### Markov 推理场景池
 
-```bash
-PYTHONPATH=python python3 examples/serving/report.py cells.csv > summary.csv
+把已运行的请求登记在一个本地 JSON 数组里。每项给出公开请求文件、能辨别输入切片的负载描述、来源环境和证据用途。环境写清实际镜像、设备、绑核、资源上限与其他运行条件。目标与来源不同时，在对应观测里填写目标环境。输入中的路径相对于登记文件解析，原有请求的相对路径仍以请求文件为准。
+
+```json
+[
+  {
+    "request": "run/request.json",
+    "workload": "四前缀交错回访，固定生成 16 个 token",
+    "environment": "910B3 · 本地 SGLang 镜像 · 卡 0,1 · 核 16–23 · 上限 128 GiB",
+    "purpose": "开发对照",
+    "observations": {
+      "host": {
+        "normal": ["timing/a/normal_observation.json", "timing/b/normal_observation.json"],
+        "memory": "memory/normal_observation.json"
+      }
+    }
+  }
+]
 ```
 
-示例从原始报告和正常记录重算，忽略表里已有的分数。输出中 `line` 留空的行汇总该组全部预测。同一目标用两份来源预测时计两格，不能当成两次独立实测。逐卡和最大单卡单列。`planned` 包含缺测，`valid` 是可评分项数，`scored_` 开头的统计量只覆盖可评分项。
+`observations` 的键对应请求中的目标名。只有预测时可整项省略这个字段。一个估计需要在不同资源上限下核对时，用一组带各自 `environment` 的观测对象代替单个对象。计时与观察内存分开运行，不把有采样的记录混入正常计时。校准、开发和独立检验按实际用途登记。
+
+```bash
+PYTHONPATH=python python3 examples/serving/pool.py data/index.json --output data/catalog
+scripts/markov.sh panel --directory data/panel --pool data/catalog/pool.json
+PYTHONPATH=python python3 examples/serving/report.py data/catalog/predictions.csv > data/rescored.csv
+```
+
+[登记程序](../../examples/serving/pool.py)按有序输入、预热和正式边界、部署、生效配置、初始状态和环境归并目标。没有同等环境依据时应分别登记。面板可按来源、配置、实测状态和模型筛选。展开场景可查来源及报告位置，载入一个目标或同批配置会分配新的输出目录。实测、分数和用途均不会写入预测请求。登记文件与目录产物保留在本机，包含数据路径，不随代码分发。
+
+`predictions.csv` 按基准展开，每行保留预测、实测次数、单次耗时、误差和原始路径。同一目标的两份来源对应两条预测，实测可以共享。同一来源重复试验或换成本时，每次只选一份结果，分开输出作比较。`memory.csv` 给出主机、逐卡和最大单卡的结果，缺少内存观察时不补零。
+
+[复算程序](../../examples/serving/report.py)只从已登记观测的行读取原始报告和正常记录，忽略已有分数。独立提供 CSV 时填写 `role`（同配置 self 或跨配置 cross）、`line`（模型）、`target`、`prediction_report`、`normal_observations`（路径 JSON 数组），另可填 `observation`（一次单独的内存观察）。路径相对于当前工作目录。汇总中 `line` 为空表示该类全部模型，`planned` 为安排对照的项数，`valid` 为可评分数。未登记实测的任务仍保留在预测表中。
+
+### 恢复采集辅助文件
+
+正式预测、详细建图和静态回放所需的文件按 `profile_manifest.json` 保留。部分采集目录将未被引用的原生分析器辅助输出无损压缩到 `trace/profiler_auxiliary.tar.zst`。只有需要用原生工具重新分析时才展开。以下命令在空目录还原辅助文件，压缩包内的路径相对于 `trace`，保留原清单与同目录的时间线。
+
+```bash
+dest=$(mktemp -d)
+tar --zstd -xf "$capture/trace/profiler_auxiliary.tar.zst" -C "$dest"
+```
 
 ### SGLang 输入分支观察
 

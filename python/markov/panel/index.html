@@ -6,6 +6,7 @@
         <title>Markov · 性能预测</title>
         <link rel="stylesheet" href="/panel.css" />
         <script defer src="/results.js"></script>
+        <script defer src="/scenarios.js"></script>
         <script defer src="/panel.js"></script>
     </head>
     <body>
@@ -20,6 +21,30 @@
         </header>
         <main>
             <div id="message" role="status" aria-live="polite"></div>
+            <section id="pool" hidden aria-labelledby="pool-title">
+                <h1 id="pool-title">Markov 推理场景池</h1>
+                <button id="open-pool">浏览场景</button>
+                <div id="pool-browser" hidden>
+                    <div class="grid">
+                        <label>搜索模型、请求或配置<input type="search" id="pool-filter" /></label>
+                        <label>查看范围<select id="pool-scope">
+                            <option value="all">全部目标</option>
+                            <option value="sources">同一目标有多个基准</option>
+                            <option value="measured">有配对实测</option>
+                            <option value="unmeasured">有预测，暂无配对实测</option>
+                            <option value="unavailable">资源不足或无法预测</option>
+                        </select></label>
+                    </div>
+                    <label>基准配置<select id="pool-origin"></select></label>
+                    <div class="actions">
+                        <button class="secondary" id="pool-previous">上一页</button>
+                        <span id="pool-count" role="status"></span>
+                        <button class="secondary" id="pool-next">下一页</button>
+                    </div>
+                    <div id="pool-list"></div>
+                    <p class="hint">实测仅供核对。载入后使用独立输出目录，可在下方调整并预览请求。</p>
+                </div>
+            </section>
             <section aria-labelledby="create-title">
                 <h1 id="create-title">创建任务</h1>
                 <div class="import">

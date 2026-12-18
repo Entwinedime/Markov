@@ -488,6 +488,7 @@ async function init() {
         request.execution.capture.detail = "semantic";
     }
     fill(templates.sglang);
+    if (bootstrap.has_pool) offerScenarios(bootstrap.directory);
     $("framework").onchange = showTargets;
     $("load-template").onclick = () => fill(templates[$("framework").value]);
     $("preview").onclick = () => safely(preview, $("preview"));
