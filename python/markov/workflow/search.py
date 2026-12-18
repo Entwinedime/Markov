@@ -18,13 +18,14 @@ from markov.artifacts.request import (
 )
 from markov.artifacts.writing import write_json
 from markov.workflow.prediction import predict
+from markov.workflow.time_selection import rank_time
 
 
 GIB = 1024**3
 
 
 def _candidate(cell: dict, prediction: dict) -> dict:
-    """Preserve prediction evidence while ranking on reservations alone."""
+    """Preserve prediction evidence across both objectives."""
     return {
         "name": cell["name"],
         "deployment": cell.get("deployment", prediction["deployment"]),
@@ -37,7 +38,15 @@ def _candidate(cell: dict, prediction: dict) -> dict:
         "cost_gaps": cell["cost_gaps"],
         **{
             key: cell[key]
-            for key in ("coverage", "time_extrapolation", "cache_shortfall", "storage", "memory", "bottlenecks", "node_scale")
+            for key in (
+                "coverage",
+                "time_extrapolation",
+                "cache_shortfall",
+                "storage",
+                "memory",
+                "bottlenecks",
+                "node_scale",
+            )
             if key in cell
         },
     }
@@ -106,6 +115,8 @@ class SearchPolicy:
     pricing: ResourcePricing | None
     maximum_time_sec: float | None = None
     resource_limits: dict[str, float] | None = None
+    minimum_kv_tokens: int | None = None
+    time_tolerance: float = 0
 
     @classmethod
     def parse(cls, raw: dict) -> SearchPolicy:
@@ -122,7 +133,7 @@ class SearchPolicy:
                 "maximum_time_sec",
             }
             | (
-                {"resource_limits"}
+                {"resource_limits", "time_tolerance", "minimum_kv_tokens"}
                 if objective == "minimum_time"
                 else {"fixed_device_gib_per_rank", "fixed_host_gib", "resource_plans", "pricing"}
             ),
@@ -133,6 +144,9 @@ class SearchPolicy:
         if objective == "minimum_time":
             if not isinstance(raw["resource_limits"], dict) or not raw["resource_limits"]:
                 raise ValueError("minimum_time needs nonempty resource_limits")
+            tolerance = raw.get("time_tolerance", 0)
+            if type(tolerance) not in (int, float) or not 0 <= tolerance <= 1:
+                raise ValueError("time_tolerance must be a fraction between 0 and 1")
             limits = {
                 required_text(name, "resource limit name"): positive_number(value, name)
                 for name, value in raw["resource_limits"].items()
@@ -148,6 +162,8 @@ class SearchPolicy:
                 None,
                 positive_number(raw["maximum_time_sec"], "maximum_time_sec") if "maximum_time_sec" in raw else None,
                 limits,
+                positive_integer(raw["minimum_kv_tokens"], "minimum_kv_tokens") if "minimum_kv_tokens" in raw else None,
+                tolerance,
             )
         plans = tuple(ResourcePlan.parse(plan) for plan in raw["resource_plans"])
         if not plans or len({plan.name for plan in plans}) != len(plans):
@@ -164,7 +180,16 @@ class SearchPolicy:
 
     def rank(self, prediction: dict) -> dict:
         if self.resource_limits is not None:
-            return self.rank_time(prediction)
+            rows = [
+                {
+                    **_candidate(cell, prediction),
+                    "resource_reservation": cell.get("resource_reservation") or {},
+                    "work_layout": cell.get("work_layout", {}),
+                }
+                for cell in prediction["cells"]
+            ]
+            return rank_time(self, rows)
+
         rows = []
         for cell in prediction["cells"]:
             row = {
@@ -300,53 +325,6 @@ class SearchPolicy:
             "pricing": asdict(self.pricing),
             "candidates": rows,
             "qualification": "Finite supplied candidates, complete formal HTTP. Seven charges cover device/host/file capacity and four transfer reservations; shared file service is apportioned once. PCIe limits are per rank and group totals are charged. No CPU, compute rental or per-byte traffic charge. Fixed reserves and prices are declared assumptions. Transfer admission permits one native-operation burst and retains native operation costs; these are software quotas, not replacement hardware. Incomplete coverage makes selection provisional. No target observations or refitting.",
-        }
-
-    def rank_time(self, prediction: dict) -> dict:
-        rows = []
-        for cell in prediction["cells"]:
-            resources = cell.get("resource_reservation", {})
-            row = _candidate(cell, prediction)
-            row.update(resource_reservation=resources, work_layout=cell.get("work_layout", {}))
-            if cell["status"] == "predicted":
-                missing = [name for name in self.resource_limits if type(resources.get(name)) not in (int, float)]
-                if missing:
-                    row.update(
-                        status="resource_accounting_unavailable",
-                        issue="Missing scalar resources: " + ", ".join(missing),
-                    )
-                elif any(resources[name] > limit for name, limit in self.resource_limits.items()):
-                    row["status"] = "resource_envelope_exceeded"
-                else:
-                    row["status"] = "ranked"
-            rows.append(row)
-        ranked = [row for row in rows if row["status"] == "ranked"]
-        baseline = next(row for row in rows if row["name"] == self.baseline)
-        limit = self.maximum_time_sec
-        if self.maximum_time_ratio is not None and baseline["prediction_status"] == "predicted":
-            limit = baseline["predicted_sec"] * self.maximum_time_ratio
-        feasible = [row for row in ranked if limit is not None and row["predicted_sec"] <= limit]
-        chosen = min(feasible, key=lambda row: (row["predicted_sec"], row["name"])) if feasible else None
-        fastest = min(ranked, key=lambda row: (row["predicted_sec"], row["name"])) if ranked else None
-        unresolved = [
-            row for row in rows if row["status"] not in {"ranked", "resource_envelope_exceeded", "resource_infeasible"}
-        ]
-        return {
-            "objective": "minimum_time",
-            "status": "completed" if not unresolved and limit is not None else "incomplete",
-            "baseline": self.baseline,
-            "maximum_time_sec": limit,
-            "selected": chosen["name"] if chosen else None,
-            "selection_status": "selected" if chosen else "no_ranked_candidate_meets_time_constraint",
-            "fastest": fastest["name"] if fastest else None,
-            "recommended": chosen["name"] if chosen else None,
-            "expected": len(rows),
-            "ranked": len(ranked),
-            "statuses": dict(Counter(row["status"] for row in rows)),
-            "resource_limits": self.resource_limits,
-            "pricing": None,
-            "candidates": rows,
-            "qualification": "Finite supplied candidates ranked by complete HTTP within declared scalar resource limits. No price or zero-cost substitution. Container memory reservation is not measured target peak; expert-memory feasibility and fine ranking need independent verification.",
         }
 
 

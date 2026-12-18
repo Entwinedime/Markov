@@ -17,6 +17,20 @@
 #include <vector>
 
 namespace markov::commands {
+namespace {
+
+nlohmann::json routing(const adapters::ktransformers::ForwardTotals & totals) {
+    return {
+        {                     "calls",                     totals.calls },
+        {    "cpu_token_expert_pairs",                 totals.cpu_pairs },
+        {    "npu_token_expert_pairs",                 totals.npu_pairs },
+        {        "max_context_tokens",               totals.max_context },
+        { "max_tokens_per_cpu_expert", totals.max_tokens_per_cpu_expert },
+        {    "cpu_expert_load_excess",    totals.cpu_expert_load_excess }
+    };
+}
+
+} // namespace
 
 nlohmann::json prediction_report(const adapters::ktransformers::PreparedPrediction & input) {
     using namespace trace_graph;
@@ -137,6 +151,8 @@ nlohmann::json prediction_report(const adapters::ktransformers::PreparedPredicti
                 { "numa_pools", target.numa_pools },
                 { "resident_experts_per_layer", target.resident_experts },
                 { "cpu_experts_per_layer", input.batches.front().layers.front().expert_counts.size() - target.resident_experts },
+                { "formal_prefill", routing(program.prefill()) },
+                { "formal_decode", routing(program.decode()) },
                 { "routing", "Base per-layer expert histograms; target routing is not read" },
                 { "region_scope", "Complete serial forward includes dense/MoE work and internal CPU/NPU overlap" } } },
             { "sampling_context", sampling },

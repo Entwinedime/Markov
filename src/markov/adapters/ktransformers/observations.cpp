@@ -89,7 +89,7 @@ private:
 
 } // namespace
 
-planning::Work Batch::forward_work(std::size_t resident, std::size_t threads, std::size_t pools, std::size_t expert_blocks) const {
+planning::Work Batch::forward_work(std::size_t resident, std::size_t threads, std::size_t pools, std::size_t expert_blocks, ForwardTotals * totals) const {
     if (!query_tokens || context_tokens < query_tokens || !threads || !pools || !resident || !expert_blocks || layers.empty())
         throw std::runtime_error("KT forward work requires query, context, routing and positive CPU resources");
 
@@ -108,10 +108,20 @@ planning::Work Batch::forward_work(std::size_t resident, std::size_t threads, st
 
         // Each LLAMAFILE forward_many gate/up job processes one expert slice
         // for all its tokens. Express its excess over balance in full-width pairs.
-        if (query_tokens >= group_min_len) {
+        if (totals || query_tokens >= group_min_len) {
             const auto hottest = *std::max_element(cpu, counts.end());
-            load_excess += std::max(0.0, static_cast<double>(hottest) / expert_blocks - static_cast<double>(pairs) / threads);
+            if (totals) totals->max_tokens_per_cpu_expert = std::max(totals->max_tokens_per_cpu_expert, hottest);
+            if (query_tokens >= group_min_len)
+                load_excess += std::max(0.0, static_cast<double>(hottest) / expert_blocks - static_cast<double>(pairs) / threads);
         }
+    }
+
+    if (totals) {
+        ++totals->calls;
+        totals->cpu_pairs += cpu_pairs;
+        totals->npu_pairs += npu_pairs;
+        totals->max_context = std::max(totals->max_context, context_tokens);
+        totals->cpu_expert_load_excess += load_excess;
     }
 
     return {

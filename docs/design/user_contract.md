@@ -126,10 +126,33 @@ fixed_host_gib 表示整组非 KV 主存预留。前者覆盖权重、workspace 
 hourly_cost_breakdown 给七项费用，window_cost_units 为小时资源成本乘正式 HTTP 秒数除以 3600，不覆盖启动和完整账单。
 recommended 与 worst_within_budget 分别为不超过 baseline 小时费用时的预测最快/最慢；并列按较低费用及稳定名字选择，正常真值不参与选点。
 
-objective=minimum_time 时，改为提供非空 resource_limits，例如 {"cpu_threads":64,"numa_pools":8,"resident_experts_per_layer":24}。
-每项是预测结果 resource_reservation 中同名标量资源量的上限，单位沿用该字段；缺项明确报告，不忽略限制。
-这一模式在资源与时间约束内选择预测最快的候选，不接受 pricing 或虚构零费用。baseline 的预测耗时可作为相对时间界，即使它自身超过本次资源限制；无候选满足时明确无解。
-KT 提供线程数、NUMA 池数和每层驻留专家数；有来源资源记录时另提供 host_memory_reserved_bytes，表示部署容器预留上限，不能当作目标实测峰值或证明显存一定足够。
+### 只比较耗时
+
+使用 `objective=minimum_time` 时，提供非空的 `resource_limits`，省去报价。每项限制与预测报告中同名标量的单位相同。以下是一份可改写的 KT 搜索请求。基准名须在预测请求的目标里，允许与采集配置不同。
+
+```json
+{
+  "prediction": "request.json",
+  "baseline": "t128_p8_g32",
+  "objective": "minimum_time",
+  "maximum_time_ratio": 1.04,
+  "time_tolerance": 0.04,
+  "minimum_kv_tokens": 65536,
+  "resource_limits": {
+    "cpu_threads": 176,
+    "host_memory_reserved_bytes": 386547056640,
+    "host_peak_bytes": 343597383680,
+    "max_device_peak_bytes": 64424509440
+  }
+}
+```
+
+1. 先核对线程与池的整除、量化分块、每池可绑定的物理核和专家划分。结构不成立会留下 `resource_infeasible`。再检查 `resource_reservation` 中的线程、池数、驻留数等声明。上例限制容器预留为 360 GiB，正式服务 PSS 峰值为 320 GiB，最大单卡峰值为 60 GiB。启动阶段还可能占用额外空间。
+2. `minimum_kv_tokens` 可选，给出完整 KV 池所需的最小 token 容量。单请求长度仍受上下文和服务配置约束。KT 采用自动分配，少驻留专家可能同时增加 KV 容量和单卡峰值。绑核、主机与卡峰值、完整池容量缺依据时只保留条件预测，补齐拓扑或独立内存观测再选。超过资源限制、缺成本和无法核算分别看各候选的 `status`、`issue`、`cost_gaps`。
+3. `fastest` 与 `tied_fastest` 保留资源允许的最短时间及全部并列项。`selected` 还需满足时间上限。相对上限以 `baseline` 的完整 HTTP 为分母，即使对照自身超过了资源限制也可提供时间参考。缺对照耗时则无法使用相对上限。没有满足条件的候选时选择为空。
+4. `time_tolerance` 默认为 0，可填 0 到 1。上例 `near_fastest` 要求同时满足对照时间的 1.04 倍和可行最短时间的 1.04 倍。`recommended` 在这些项里依次优先选择较少的线程、池、驻留名额和配置改动，再按耗时、输入顺序选择。`thread_only` 固定对照的池数与驻留数，独立应用同一规则。波动范围由调用方事前声明，不能当作统计置信区间。
+
+查看 `work_layout.formal_prefill` 和 `formal_decode` 可分别读出调用次数、最大上下文、CPU 和 NPU 处理的 token 与专家配对数。每个 token 在一层路由给一个专家计一次。`max_tokens_per_cpu_expert` 是单次调用中单层最忙的 CPU 专家接收的 token 数，`cpu_expert_load_excess` 衡量分块后超过均分工作量的部分。目标沿用来源路由。当前只有整个前向的时间，无法单独量出 CPU、传输和汇合等待。建议需用相同资源的正常运行核实。
 
 ## 独立 target 评价
 
@@ -335,6 +358,8 @@ PYTHONPATH=python python3 examples/serving/compare.py --prediction "$report" --t
 ```
 
 `observations` 的键对应请求中的目标名。只有预测时可整项省略这个字段。一个估计需要在不同资源上限下核对时，用一组带各自 `environment` 的观测对象代替单个对象。计时与观察内存分开运行，不把有采样的记录混入正常计时。校准、开发和独立检验按实际用途登记。
+
+某个请求执行了搜索时，在索引同一项增加 `"search_report": "运行目录/search/report.json"`。登记程序核对来源报告、候选、时间和内存。场景里的 `selection` 用于查看该候选在这次比较中的资格、建议、并列和约束，原始预测状态另列。换另一组资源上限时保留其搜索报告，场景池只选用一份，避免同一预测重复计数。
 
 ```bash
 PYTHONPATH=python python3 examples/serving/pool.py data/index.json --output data/catalog

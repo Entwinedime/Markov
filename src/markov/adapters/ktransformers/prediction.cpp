@@ -110,9 +110,10 @@ PreparedPrediction prepare_prediction(const Json & raw, source::ProfileManifest 
         const auto threads = positive(configuration, "kt_cpuinfer");
         const auto pools = positive(configuration, "kt_threadpool_count");
         const auto resident = positive(configuration, "kt_num_gpu_experts");
-        if (threads < pools || expert_width % pools || pools > expert_blocks || resident >= positive(model, "n_routed_experts"))
-            throw std::runtime_error("KT CPU pools or expert partition are not valid for the native backend geometry");
         auto infeasible = binding_issue(captured.value("resource_envelope", Json::object()), threads, pools);
+        if (resident >= positive(model, "n_routed_experts")) infeasible = "KT placement must leave at least one routed expert on CPU";
+        else if (expert_width % pools || pools > expert_blocks)
+            infeasible = "KT NUMA pools must divide the expert width and each receive a LLAMAFILE quantization block";
         targets.push_back({ item.at("name").get<std::string>(), std::move(configuration), threads, pools, resident, std::move(infeasible) });
     }
 
@@ -192,7 +193,12 @@ void Program::start(planning::ProgramRuntime & runtime) {
             const auto & batch = input_.batches[batch_index++];
             frontend(batch.frontend_cost, id);
 
-            work_.push_back(batch.forward_work(target_.resident_experts, target_.cpu_threads, target_.numa_pools, input_.expert_blocks));
+            auto & totals = batch.iteration == 0 ? prefill_ : decode_;
+            work_.push_back(batch.forward_work(target_.resident_experts,
+                                               target_.cpu_threads,
+                                               target_.numa_pools,
+                                               input_.expert_blocks,
+                                               source.requests[id].formal ? &totals : nullptr));
             planning::PlannedOperation operation{ 0, std::cref(work_.back()) };
             operation.source_cost = batch.source_cost;
             operation.position = planning::OperationPosition{ id, batch.iteration, 0, "forward" };

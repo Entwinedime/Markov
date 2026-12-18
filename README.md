@@ -81,8 +81,18 @@ predict 从数据库导出本组的只读选择，用户无需手拼模型文件
 同一正式窗口的主机进程组和每张卡的峰值见 [外部观测说明](docs/design/user_contract.md#推理服务内存观测)。默认关闭。
 [批量实验示例](examples/hicache_matrix/README.md)演示了如何在同一组请求上交叉比较配置，重用采集并保留失败与成本缺项。
 这些数字是实验布局，当前实际完成范围以运行结果为准。
-有限候选可用 `scripts/markov.sh search --request /path/to/search.json`，在完整预测上按资源配额和声明报价选择。
+有限候选用 `scripts/markov.sh search --request /path/to/search.json`，在同一批正式请求上比较。
 [HiCache 搜索例子](examples/hicache_search/README.md)负责组合参数与独立正常确认；回访和低复用场景已运行有限实例，完整精度与真实全空间排名仍未认证。
+
+KT 可以从一份可用的预测请求生成线程、池数和驻留专家的组合。先检查机器上真正生效的默认值和资源上限。下例对照为 128 线程、8 池、每层 32 个驻留专家，要求主机正式峰值不超过 320 GiB、单卡不超过 60 GiB。生成器保留原基准、性能库与采集预算，替换目标，写入新目录。
+
+```bash
+PYTHONPATH=python python3 examples/serving/kt_search.py \
+  --request /path/to/kt-request.json --output data/kt-selection --baseline 128 8 32
+scripts/markov.sh search --request data/kt-selection/search.json
+```
+
+在面板导入生成的 `search.json` 也可操作。先看 `search/report.json` 的 `selected` 了解满足约束的最短时间方案，再看 `thread_only` 和 `recommended`。要严格按最短时间选择，将 `time_tolerance` 设为 0。资源预留、服务峰值、KV 容量和启动检查的用法见[有限资源搜索](docs/design/user_contract.md#有限资源搜索)。
 
 ## 已验证范围与限制
 

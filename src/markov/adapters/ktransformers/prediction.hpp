@@ -49,11 +49,14 @@ public:
     void on_event(trace_graph::planning::ProgramRuntime &, const trace_graph::simulation::Event & event) override;
     bool complete() const override;
     const std::vector<RequestResult> & requests() const { return requests_; }
+    const ForwardTotals & prefill() const { return prefill_; }
+    const ForwardTotals & decode() const { return decode_; }
 
 private:
     const PreparedPrediction & input_;
     const PredictionTarget & target_;
     std::deque<trace_graph::planning::Work> work_;
+    ForwardTotals prefill_, decode_;
     std::vector<RequestResult> requests_;
 };
 
