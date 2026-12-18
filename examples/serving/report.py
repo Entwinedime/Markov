@@ -10,6 +10,7 @@ import sys
 
 from compare import compare
 from markov.artifacts.request import read_json
+from markov.artifacts.writing import write_rows
 
 
 def scores(pair):
@@ -53,6 +54,66 @@ def summarize(pairs):
         yield {"role": role, "line": line, "metric": metric, **distribution(items)}
 
 
+def add_contrasts(rows):
+    """Decompose the error only when the base itself has a matching clean run."""
+    def source(row):
+        return row["manifest"], row["initial"], row["source_environment"], row["performance"]
+
+    anchors = {
+        source(row): row
+        for row in rows
+        if row["role"] == "self"
+        and row["environment"] == row["source_environment"]
+        and row["delta"] is not None
+    }
+    for row in rows:
+        base = anchors.get(source(row))
+        row.update(base_bias_sec=None, predicted_change_sec=None, observed_change_sec=None, change_bias_sec=None)
+        row["intervals_overlap"] = None
+        if not base or row["delta"] is None:
+            continue
+
+        predicted = row["predicted_sec"] - base["predicted_sec"]
+        measured = row["mean_sec"] - base["mean_sec"]
+        row.update(
+            base_bias_sec=base["delta"],
+            predicted_change_sec=predicted,
+            observed_change_sec=measured,
+            change_bias_sec=predicted - measured,
+        )
+        if min(row["n"], base["n"]) >= 2:
+            row["intervals_overlap"] = max(row["minimum_sec"], base["minimum_sec"]) <= min(
+                row["maximum_sec"], base["maximum_sec"]
+            )
+
+
+def by_target(rows):
+    """One vote per observed condition, even when several bases use it."""
+    groups = defaultdict(list)
+    for row in rows:
+        if row["n"]:
+            groups[row["scenario"]].append(row)
+    for scene, group in groups.items():
+        runs = {frozenset(row["normal_observations"]) for row in group}
+        if len(runs) != 1:
+            raise ValueError(f"Predictions for {scene} must share all clean repeats")
+
+        valid = [row for row in group if row["ape_percent"] is not None]
+        worst = max(valid, key=lambda row: row["ape_percent"], default=None)
+        yield {
+            "scenario": scene,
+            "line": group[0]["line"],
+            "workload": group[0]["workload"],
+            "sources": len(group),
+            "scored": len(valid),
+            "repeats": group[0]["n"],
+            "mean_sec": group[0]["mean_sec"],
+            "mean_ape_percent": sum(row["ape_percent"] for row in valid) / len(valid) if valid else None,
+            "worst_ape_percent": worst["ape_percent"] if worst else None,
+            "worst_source": worst["manifest"] if worst else None,
+        }
+
+
 def recompute(rows):
     # Read each result once for adjacent targets. Only paths and labels come
     # from the CSV. A missing measurement is never a zero-second response.
@@ -69,16 +130,6 @@ def recompute(rows):
 
         observed = Path(row["observation"]) if row.get("observation") else None
         yield row["role"], row["line"], compare(prediction, row["target"], normal, observed)
-
-
-def write_rows(stream, rows):
-    records = iter(rows)
-    first = next(records, None)
-    if first is not None:
-        writer = csv.DictWriter(stream, fieldnames=first, lineterminator="\n")
-        writer.writeheader()
-        writer.writerow(first)
-        writer.writerows(records)
 
 
 if __name__ == "__main__":

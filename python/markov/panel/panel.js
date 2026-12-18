@@ -26,6 +26,27 @@ const labels = {
     resource_reservation_invalid: "资源预留不合理",
     structure_unavailable: "执行结构尚不支持",
 };
+
+function issueText(row) {
+    const gap = row.cost_gaps?.[0];
+    if (gap?.work) {
+        const work = gap.work;
+        const keys = gap.affected_features?.length ? gap.affected_features : Object.keys(work.features);
+        const shape = keys.map((key) => `${key}=${work.features[key] ?? "缺失"}`).join("，");
+        return `请补充 ${work.operation} 的独立耗时数据${shape ? "（" + shape + "）" : ""}。`;
+    }
+
+    const cache = row.cache_shortfall;
+    if (!cache) return row.issue || "无可用估计";
+
+    let detail = `${cache.request} 申请 ${cache.required_device_pages} 页，设备只剩 ${cache.available_device_pages} 页，主机剩 ${cache.available_host_pages} 页。`;
+    if (cache.pending_file_write_pages)
+        detail += `文件仍在写入，涉及 ${cache.pending_file_write_pages} 页。`;
+    if (cache.reserved_prefetch_pages)
+        detail += `预取仍保留 ${cache.reserved_prefetch_pages} 页。`;
+    return detail + "可尝试增大缓存或调整写回策略。";
+}
+
 let token,
     templates,
     current,

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-import csv
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
@@ -16,7 +15,7 @@ from urllib.parse import urlsplit
 from markov.artifacts.performance import PerformanceData, maintenance_document
 from markov.artifacts.request import PredictionRequest, read_json
 from markov.artifacts.workload import Workload
-from markov.artifacts.writing import write_json
+from markov.artifacts.writing import prediction_fields, write_json, write_rows
 from markov.workflow.planning import plan_prediction
 from markov.workflow.search import SearchPolicy
 from markov.workflow.tasks import Tasks, task_lock
@@ -28,65 +27,31 @@ ROOT = ASSETS.parents[2]
 
 def result_csv(rows: list[dict]) -> bytes:
     """The JSON export retains the complete trace and per-request evidence."""
-    fields = (
-        "name",
-        "status",
-        "issue",
-        "framework",
-        "tensor_parallel",
-        "cpu_threads",
-        "numa_pools",
-        "resident_experts_per_layer",
-        "cpu_experts_per_layer",
-        "formal_http_sec",
-        "predicted_sec",
-        "hourly_cost_units",
-        "window_cost_units",
-        "memory_status",
-        "host_peak_bytes",
-        "device_peaks_bytes",
-        "max_device_peak_bytes",
-        "memory_extrapolated",
-        "memory_issues",
-        "bottleneck_status",
-        "time_extrapolated_queries",
-        "leading_stage",
-        "leading_scope",
-        "leading_critical_ns",
-        "unexplained_ns",
-        "longest_request",
-        "node_scale",
-    )
-    stream = io.StringIO()
-    writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
-    writer.writeheader()
-    for row in rows:
-        memory = row.get("memory", {})
-        devices = {card["device"]: card["peak_bytes"] for card in memory.get("devices", [])}
-        path = row.get("bottlenecks", {})
-        leading = next(iter(path.get("stages", [])), {})
-        writer.writerow(
-            {
-                **row.get("deployment", {}),
-                **row.get("resource_reservation", {}),
-                **row.get("work_layout", {}),
-                **row,
-                "memory_status": memory.get("status"),
-                "host_peak_bytes": memory.get("host", {}).get("peak_bytes"),
-                "device_peaks_bytes": json.dumps(devices) if devices else None,
-                "max_device_peak_bytes": memory.get("max_device_peak_bytes"),
-                "memory_extrapolated": memory.get("extrapolated"),
-                "memory_issues": " | ".join(memory.get("issues", []) + memory.get("extrapolation_reasons", [])),
-                "bottleneck_status": path.get("status"),
-                "time_extrapolated_queries": row["coverage"].get("extrapolated", 0) if row.get("coverage") else None,
-                "leading_stage": leading.get("operation"),
-                "leading_scope": leading.get("timing_scope"),
-                "leading_critical_ns": leading.get("critical_ns"),
-                "unexplained_ns": path.get("unexplained_ns"),
-                "longest_request": (path.get("longest") or {}).get("request_id"),
-                "node_scale": json.dumps(row["node_scale"], ensure_ascii=False) if row.get("node_scale") else None,
+    def records():
+        for row in rows:
+            deployment = row.get("deployment", {})
+            resources = row.get("resource_reservation", {})
+            yield {
+                "name": row["name"],
+                **prediction_fields(row),
+                "framework": deployment.get("framework"),
+                "tensor_parallel": deployment.get("tensor_parallel"),
+                "cpu_threads": resources.get("cpu_threads"),
+                "numa_pools": resources.get("numa_pools"),
+                "threads_per_pool": resources.get("threads_per_pool"),
+                "native_cpu_binding_checked": resources.get("native_cpu_binding_checked"),
+                "binding_issue": resources.get("binding_issue"),
+                "resident_experts_per_layer": resources.get("resident_experts_per_layer"),
+                "cpu_experts_per_layer": row.get("work_layout", {}).get("cpu_experts_per_layer"),
+                "formal_http_sec": row.get("formal_http_sec"),
+                "predicted_sec": row.get("predicted_sec"),
+                "hourly_cost_units": row.get("hourly_cost_units"),
+                "window_cost_units": row.get("window_cost_units"),
+                "node_scale": row.get("node_scale") or None,
             }
-        )
+
+    stream = io.StringIO()
+    write_rows(stream, records())
     return stream.getvalue().encode("utf-8-sig")
 
 

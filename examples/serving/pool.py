@@ -7,11 +7,11 @@ import json
 from pathlib import Path
 
 from compare import compare_cell, effective_configuration, settings
-from report import summarize, write_rows
+from report import add_contrasts, by_target, summarize
 
 from markov.artifacts.request import PredictionRequest, read_json, required_text
 from markov.artifacts.workload import Workload
-from markov.artifacts.writing import write_json
+from markov.artifacts.writing import prediction_fields, write_json, write_rows
 
 
 def identity(value):
@@ -135,6 +135,9 @@ class ScenarioPool:
         config = settings(cell["configuration"])
         role = "self" if deployed == deployment and config == base else "cross"
         model = Path(deployed["model"]).name
+        changes = sorted(key for key in config.keys() | base.keys() if config.get(key) != base.get(key))
+        if deployment["tensor_parallel"] != deployed["tensor_parallel"]:
+            changes.insert(0, "tensor_parallel")
         target = identity([work[0], deployed, config, environment, boundary])
         label = " · ".join([model, work[1], description(deployed, config)])
         scenario = self.scenarios.setdefault(
@@ -170,16 +173,20 @@ class ScenarioPool:
             "base": description(deployment, base),
             "source_environment": entry["environment"],
             "role": role,
+            "changed_fields": ", ".join(changes),
             "target": name,
             "request": str(path),
             "manifest": str(manifest),
             "prediction_report": str(result),
             "purpose": entry["purpose"],
-            "status": cell["status"],
-            "issue": cell.get("issue"),
+            **prediction_fields(cell),
+            "normal_observations": pair.get("normal", []),
+            "observation": pair.get("observed"),
             "predicted_sec": cell["formal_http_sec"],
             "mean_sec": timing.get("mean_sec"),
             "ape_percent": timing.get("ape_percent"),
+            "accuracy_percent": timing.get("accuracy_percent"),
+            "measurement_issues": timing.get("issues", []),
             "n": timing.get("n", 0),
             "source_binding_checked": cell.get("resource_reservation", {}).get("native_cpu_binding_checked"),
             "samples_sec": timing.get("samples_sec", []),
@@ -195,8 +202,6 @@ class ScenarioPool:
                 "environment": environment,
                 "initial": boundary,
                 **point,
-                "normal_observations": json.dumps(pair.get("normal", [])),
-                "observation": pair.get("observed"),
                 "minimum_sec": timing.get("minimum_sec"),
                 "maximum_sec": timing.get("maximum_sec"),
                 "delta": timing.get("delta"),
@@ -206,6 +211,8 @@ class ScenarioPool:
         if pair:
             pair.pop("requests")
             self.pairs.append((role, model, pair))
+            if memory:
+                point["memory_comparison"] = pair["memory"]
             for item in pair.get("memory", []):
                 self.memory.append({"scenario": target, "request": str(path), "target": name, **item})
 
@@ -237,8 +244,13 @@ class ScenarioPool:
 
         if len({s["name"] for s in scenes}) != len(scenes):
             raise ValueError("Specify distinct workload descriptions for different input slices")
+        add_contrasts(self.rows)
         write_json(output / "pool.json", scenes)
-        for filename, rows in (("predictions.csv", self.rows), ("memory.csv", self.memory)):
+        for filename, rows in (
+            ("predictions.csv", self.rows),
+            ("targets.csv", by_target(self.rows)),
+            ("memory.csv", self.memory),
+        ):
             table(output / filename, ({**r, "scenario": self.scenarios[r["scenario"]]["name"]} for r in rows))
 
         table(output / "summary.csv", summarize(self.pairs))

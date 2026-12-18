@@ -14,6 +14,9 @@ performance.database 指向已维护的性能库，或用 performance.models 显
 可选 performance.sampling_budget 声明整组共享补采的六项累计预算，需要同时提供 database 和 execution.capture。
 没有现行模型时可从空库开始；只有实际成本查询发现缺口才补采，维护后重新执行目标，绝不填零遍历分支。
 已有库缺少某个目标部署的模型时，该目标仍进行结构与资源检查，分别报告缺成本或不可行；不因一个部署没有模型就让整组提前退出。没有补采预算时只报告缺口。
+
+跨 TP 到多卡部署时，如果提示 `batch.decode / input_ready_group_interval` 缺失，先检查目标部署已有的独立区域采样。采样保留了各卡的迭代号、调用入口和输入元数据设备区间时，可用 `maintain` 将原始 `region_measurements.json` 同时列入 `imports` 和 `training`，适配器为 `sglang_regions`。把 `responses` 限于上述计时项，`implementation` 取 `sglang.ascend.eager`，原有其他选择保持不变。只有单卡记录或缺少完整迭代时，需要相应部署的独立采样。
+
 execution.kernel_cache_initial_state 必须为 empty 或 prepared。
 empty/prepared 是声明的初始条件，不是自动检测结果。输入准备另按原生工作规格记录新准备数量；
 首次 phase 仍覆盖未细分的初次准备，不能保证还原全部编译器或驱动缓存状态。
@@ -62,6 +65,7 @@ cache_capacity_pages 按参与进程报告 device/host 页容量；文件目标�
 issue_finished_ns 是发起响应结束，stopped_ns 是固定停止快照，accepted_ns 是接受/就绪完成；它们都是预测时钟，不是 source 观测坐标。
 storage 中的 rank_read_pages、rank_copied_pages、rank_rejected_copies、rank_new_pages、rank_existing_pages
 累计所有 rank 的文件 worker 工作量；请求级页数仍表示逻辑 KV 页。例如 TP2 的同一逻辑页读两份，计为两个 rank_read_pages。
+`rank_rejected_copies` 表示预取停止后仍完成的页复制次数，包含预热，这些页不再发布。出现该提示时，查看逐请求的停止时间、已发布页数和首次准备情况。即使总读盘量接近，读盘速度也会影响能赶上本轮计算的前缀长度。
 rank_disk_evictions 同样累计各 rank，peak_rank_stored_pages 则是单 rank 文件驻留的峰值。
 issued_ns、first_check_ns、accepted_ns、worker_finished_ns 分别报告同一仿真时钟的发起、首次检查、接受与后台返回；
 相应操作未发生时为 null。后台读完并不自动插入缓存，接受仍依赖请求端检查及已发布的前缀。
@@ -69,6 +73,8 @@ cost_requirements 将整组中相同的成本缺口归并，并列出受影响�
 自动准备按实际工作及来源上下文构造独立小负载，多目标共享；目前支持区域响应、批量备份、整批回载、失败回载控制与 buffered 文件 worker。
 补采只更新本轮缺口，并补入同次采集能提供、库中尚未具备的其他响应；其他已有选择保留，生成的维护请求记录实际范围。
 逐请求 device_hit_pages 表示进入计算时设备上已就绪的前缀，包含本次成功回载；它与 loaded_pages 不能相加。loaded_pages 只计实际回载页，原本的设备命中为二者之差。
+
+文件预取里，`published_pages` 记录逐页发布的进度，`accepted_pages` 是调度器停止等待时接受的页数，`inserted_pages` 是扣掉重复前缀后新插入的页数。配对示例按原生统计方式拆分复用量。文件复用取新插入与实际回载的较小值，回载余量归主机。旧报告缺少插入量时，不能从发布量反推实际命中。逐请求的 `predicted_reused_tokens` 和 `normal_reused_tokens` 分别给预测与各次实测，缺明细时只列已知项。
 failed_load_attempts 记录回载失败转重新计算的次数；失败不计为成功传输。
 base 的 runtime.hicache.load_failed 只在实际两次设备分配失败后记录，包含请求、rank、页/段及成功子备份数，不读取缓存快照。
 其包络由目标失败控制和已执行备份替代，不再次迁移进控制残余；原始 DAG 的观测时间保留。
@@ -294,6 +300,8 @@ PYTHONPATH=python python3 examples/serving/observer.py "$off1" "$on1" "$on2" "$o
 
 外部观察会扰动时间。观测任务只提供内存依据，不能选作计时训练。需要补时间时另跑关闭观测的校准。自动补采计时也会关闭观测。导入只增加独立事实，保留已发布的计时模型。使用 `performance.database` 的任务在下次预测时取得该部署的观测。若直接指定 `performance.models`，只使用该文件所带的依据，即使同时声明数据库和预算也不会自动补采。
 
+Qwen 同时缺少权重布局和内存观测时要分两步处理。先用当前采集程序重新获取带有模型结构信息的基准，再给目标用到的每种 TP 导入一份独立内存记录。布局缺失时，单独补充内存观测仍无法估计峰值。不同 TP 的运行时工作区和通信缓冲不能按卡数等分。
+
 导入区域采集时保留同目录的 `capture_input.json`，由它区分采集用途。KT 旧库若未保留逐层专家负载，可以继续使用已导出的计时模型。要训练新模型或扩展旧库的覆盖范围，请用 `maintain` 把原始独立采集导入一个新数据库，明确选择干净的 `training` 来源。已有逐层路由和配置时无需重新运行模型。CPU 绑核、配额或运行环境改变后，应重新核对适用性。
 
 在 `plan` 的 `maintained_selections` 核对每种 TP 的 `memory_observations` 数量。数量只表示有记录，具体是否可用由布局、采样范围和实际执行决定。不提供内存观测也能预测时间。禁止将正常 HTTP 评价目录或目标 profile 导入训练库。
@@ -336,7 +344,11 @@ PYTHONPATH=python python3 examples/serving/report.py data/catalog/predictions.cs
 
 [登记程序](../../examples/serving/pool.py)按有序输入、预热和正式边界、部署、生效配置、初始状态和环境归并目标。没有同等环境依据时应分别登记。面板可按来源、配置、实测状态和模型筛选。展开场景可查来源及报告位置，载入一个目标或同批配置会分配新的输出目录。实测、分数和用途均不会写入预测请求。登记文件与目录产物保留在本机，包含数据路径，不随代码分发。
 
-`predictions.csv` 按基准展开，每行保留预测、实测次数、单次耗时、误差和原始路径。同一目标的两份来源对应两条预测，实测可以共享。同一来源重复试验或换成本时，每次只选一份结果，分开输出作比较。`memory.csv` 给出主机、逐卡和最大单卡的结果，缺少内存观察时不补零。
+`predictions.csv` 按基准展开，每行保留预测、实测次数、单次耗时、误差和原始路径。同一目标的两份来源对应两条预测，实测可以共享。同一来源重复试验或换成本时，每次只选一份结果，分开输出作比较。固定输出被截断时，`measurement_issues` 列出原始记录、请求和实际长度，整批不计精度。`memory.csv` 给出主机、逐卡和最大单卡的结果，缺少内存观察时不补零。
+
+`targets.csv` 将同一目标的多份预测放在一起，列出平均误差和最差来源。要分清偏差来自起点还是配置变化，可以在 `predictions.csv` 中对照 `base_bias_sec` 和 `change_bias_sec`。两项相加等于该目标的预测秒数减实测均值。配置相同而设备或资源限制不同的记录仍保留环境信息，不用作同环境起点。
+
+面板与预测表都列出正式服务峰值、关键路径中占时最长的工作和耗时外推次数。展开“主机与逐卡峰值对照”可看各项实测和误差。表格中的逐卡字节数、成本缺项和测量问题可按 JSON 解析。超出采样范围时，先从预测报告的 `time_extrapolation` 核对哪些变量越界。缺少估计时，`cost_gaps` 给出要补的工作与规格，`cache_shortfall` 记录发生分配失败时的页数。
 
 [复算程序](../../examples/serving/report.py)只从已登记观测的行读取原始报告和正常记录，忽略已有分数。独立提供 CSV 时填写 `role`（同配置 self 或跨配置 cross）、`line`（模型）、`target`、`prediction_report`、`normal_observations`（路径 JSON 数组），另可填 `observation`（一次单独的内存观察）。路径相对于当前工作目录。汇总中 `line` 为空表示该类全部模型，`planned` 为安排对照的项数，`valid` 为可评分数。未登记实测的任务仍保留在预测表中。
 

@@ -22,6 +22,7 @@ const scopeLabels = {
     thread_cpu: "CPU 线程",
     input_ready_thread_cpu: "CPU 线程",
     input_ready_caller_interval: "调用方",
+    input_ready_group_interval: "最后一张卡的调用返回",
     caller_blocking_interval: "阻塞等待",
     current_stream_interval: "当前计算流",
     between_requests: "请求间隔",
@@ -58,9 +59,15 @@ function memoryDetails(box, memory) {
     rawDetails(box, "查看峰值组成、观测来源与适用范围", memory);
 }
 
+function prefetchNotice(box, rejected) {
+    if (!rejected) return;
+    text(box, "p", `预取停止后仍有 ${rejected} 次页复制完成，未计入命中（含预热，各卡合计）。读盘快慢可能改变命中长度，进而触发新的计算准备。`, "notice");
+}
+
 function pathDetails(box, row) {
     const path = row.bottlenecks;
     text(box, "h3", "哪些工作拖慢了响应");
+    prefetchNotice(box, row.storage?.rank_rejected_copies);
     if (row.node_scale?.length)
         rawDetails(box, "耗时缩放规则和实际命中次数", row.node_scale);
     if (row.coverage?.extrapolated)
@@ -128,7 +135,7 @@ function results(box, report) {
         text(
             box,
             "p",
-            `${missing.length} 个配置缺少适用的成本数据，尚无完整耗时。可在共享预算内补采，或先导入同部署的独立数据再继续；缺项没有被填成零。`,
+            `${missing.length} 个配置缺少适用的成本数据，尚无完整耗时。可在共享预算内补采，或先导入同部署的独立数据再继续。`,
             "notice",
         );
     if (rows.some((row) => row.status === "resource_accounting_unavailable"))
@@ -145,8 +152,10 @@ function results(box, report) {
             "声明的 base 非 KV 显存预留小于模型权重本身。请增加这项预留，并计入运行缓冲；这些配置没有参与费用排序。",
             "notice",
         );
-    rows.filter((row) => row.issue).forEach((row) =>
-        text(box, "p", `${row.name}：${row.issue}`, "notice"),
+    if (rows.some((row) => row.resource_reservation?.native_cpu_binding_checked === false))
+        text(box, "p", "基准缺少物理核分布，无法确认每个线程池能完成绑核。部署前请重新采集基准。", "notice");
+    rows.filter((row) => row.issue || row.cost_gaps?.length).forEach((row) =>
+        text(box, "p", `${row.name} · ${issueText(row)}`, "notice"),
     );
     const baselineLabel = text(box, "label", "比较基准"),
         select = document.createElement("select");

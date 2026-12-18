@@ -12,11 +12,11 @@ from markov.workflow.evaluation import normal_statistics
 
 def difference(predicted, measured):
     if predicted is None or not measured:
-        return {"delta": None, "ape_percent": None, "signed_error_percent": None}
+        return {"delta": None, "ape_percent": None, "signed_error_percent": None, "accuracy_percent": None}
 
     delta = predicted - measured
     signed = 100 * delta / measured
-    return {"delta": delta, "ape_percent": abs(signed), "signed_error_percent": signed}
+    return {"delta": delta, "ape_percent": abs(signed), "signed_error_percent": signed, "accuracy_percent": 100 - abs(signed)}
 
 
 def effective_configuration(capture):
@@ -35,7 +35,7 @@ def settings(configuration):
     return result
 
 
-def observe(path, cell, workload, memory):
+def observe(path, cell, workload, memory, issues):
     capture = read_json(path.parent / "capture_input.json")
     if (
         capture.get("observe_memory", False) != memory
@@ -47,7 +47,8 @@ def observe(path, cell, workload, memory):
 
     observation = read_json(path)
     rows = read_json(path.parent / observation["workload_report"])["requests"]
-    formal = [row for row in rows if row["kind"] == "request" and row["measure"]]
+    requests = [row for row in rows if row["kind"] == "request"]
+    formal = [row for row in requests if row["measure"]]
     ids = [row["logical_request_id"] for row in formal]
     expected = [row["request"] for row in cell["requests"] if row["formal"]]
     if (
@@ -57,13 +58,45 @@ def observe(path, cell, workload, memory):
     ):
         raise ValueError(f"Expected all formal requests in prediction order: {path}")
 
-    return {
-        row["logical_request_id"]: float((Decimal(row["end_time_ms"]) - Decimal(row["start_time_ms"])) / 1000)
-        for row in formal
-    }
+    # A successful HTTP response can still be truncated by the backend.
+    # A shorter warmup also changes the initial state of the timed requests.
+    for spec, row in zip(workload["requests"], requests, strict=True):
+        if spec.get("ignore_eos") and row.get("generated_tokens") != spec["max_new_tokens"]:
+            issues.append(
+                f"{path} {row['logical_request_id']} generated {row.get('generated_tokens')} "
+                f"of {spec['max_new_tokens']} required tokens"
+            )
+
+    return {row["logical_request_id"]: row for row in formal}
 
 
-def memory_domains(memory, formal, ranks):
+def measured_reuse(row):
+    meta = row.get("response", {}).get("meta_info", {})
+    total = meta.get("cached_tokens")
+    detail = meta.get("cached_tokens_details")
+    if not detail and total != 0:
+        return {"total": total}
+
+    return {"total": total, **{key: (detail or {}).get(key, 0) for key in ("device", "host", "storage")}}
+
+
+def predicted_reuse(row, page):
+    if row.get("device_hit_pages") is None:
+        return None
+    total = page * row["device_hit_pages"]
+    loaded = page * row["loaded_pages"]
+    reuse = {"total": total, "device": total - loaded}
+
+    # SGLang reports the part of the host load newly inserted from storage.
+    # Published pages can duplicate an existing prefix or miss the deadline.
+    prefetch = row.get("prefetch")
+    if prefetch is not None and "inserted_pages" not in prefetch and loaded:
+        return reuse
+    storage = min(loaded, page * (prefetch or {}).get("inserted_pages", 0))
+    return {**reuse, "host": loaded - storage, "storage": storage}
+
+
+def memory_domains(memory, formal, ranks, observation_issues=()):
     predicted = {card["device"]: card for card in memory.get("devices", [])}
     observed = {card["device"]: card for card in formal.get("devices", [])}
     pairs = [("host", memory.get("host", {}), formal.get("host", {}))]
@@ -102,7 +135,9 @@ def memory_domains(memory, formal, ranks):
         same_counter = estimate.get("method") == actual.get("method")
         if peak is not None and measured is not None and not same_counter:
             issues.append("Predicted and observed peaks use different counters")
-        scores = difference(peak, measured if same_counter and status == "completed" else None)
+        issues.extend(observation_issues)
+        usable = same_counter and status == "completed" and not observation_issues
+        scores = difference(peak, measured if usable else None)
         yield {
             "domain": name,
             "physical_device": actual.get("physical_device"),
@@ -113,6 +148,7 @@ def memory_domains(memory, formal, ranks):
             "observed_request": actual.get("peak_request"),
             "predicted_bytes": peak,
             "observed_bytes": measured,
+            "underestimate_mib": max(0, -scores["delta"]) / 2**20 if scores["delta"] is not None else None,
             "issues": issues,
             **scores,
         }
@@ -129,7 +165,8 @@ def compare_cell(cell, workload, normal, observed=None):
         raise ValueError("NodeScale changed operation costs. Use an unscaled prediction for accuracy scoring.")
 
     samples = list(dict.fromkeys(str(Path(path).resolve()) for path in normal))
-    runs = [observe(Path(path), cell, workload, False) for path in samples]
+    issues = []
+    runs = [observe(Path(path), cell, workload, False, issues) for path in samples]
     if not runs or any(list(run) != list(runs[0]) for run in runs[1:]):
         raise ValueError("Expected matching formal requests in all clean runs")
 
@@ -139,34 +176,44 @@ def compare_cell(cell, workload, normal, observed=None):
         "target": cell["name"],
         "prediction_status": cell["status"],
         "normal": samples,
-        "timing": {**timing, "predicted_sec": predicted, **difference(predicted, timing["mean_sec"])},
+        "timing": {
+            **timing,
+            "predicted_sec": predicted,
+            "issues": issues,
+            **difference(predicted, None if issues else timing["mean_sec"]),
+        },
         "requests": [],
     }
     by_id = {row["request"]: row for row in cell["requests"] if row["formal"]}
     for identity in runs[0]:
-        seconds = [run[identity] for run in runs]
-        estimate = by_id.get(identity, {}).get("http_sec")
-        result["requests"].append(
-            {
-                "request": identity,
-                "normal_sec": seconds,
-                "predicted_sec": estimate,
-                **difference(estimate, mean(seconds)),
-            }
-        )
+        rows = [run[identity] for run in runs]
+        seconds = [float((Decimal(row["end_time_ms"]) - Decimal(row["start_time_ms"])) / 1000) for row in rows]
+        request = by_id.get(identity, {})
+        estimate = request.get("http_sec")
+        score = {
+            "request": identity,
+            "normal_sec": seconds,
+            "predicted_sec": estimate,
+            **difference(estimate, None if issues else mean(seconds)),
+        }
+        if cell["deployment"]["framework"] == "sglang":
+            score["normal_reused_tokens"] = [measured_reuse(row) for row in rows]
+            score["predicted_reused_tokens"] = predicted_reuse(request, cell["configuration"]["page_size"])
+        result["requests"].append(score)
 
     if observed:
-        if list(observe(observed, cell, workload, True)) != list(runs[0]):
+        memory_issues = []
+        if list(observe(observed, cell, workload, True, memory_issues)) != list(runs[0]):
             raise ValueError("Expected matching formal requests in the memory observation")
         normal_statistics([str(observed)])
         path = observed.parent / "memory_observation.json"
         report = read_json(path) if path.is_file() else {}
         result["observed"] = str(observed)
-        result["memory_issues"] = report.get("issues", [])
+        result["memory_issues"] = report.get("issues", []) + memory_issues
         if not report.get("formal"):
             result["memory_issues"].append(f"Missing formal memory observations in {path}")
         ranks = cell["deployment"]["tensor_parallel"]
-        result["memory"] = list(memory_domains(cell.get("memory", {}), report.get("formal") or {}, ranks))
+        result["memory"] = list(memory_domains(cell.get("memory", {}), report.get("formal") or {}, ranks, memory_issues))
     return result
 
 

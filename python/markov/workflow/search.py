@@ -37,7 +37,7 @@ def _candidate(cell: dict, prediction: dict) -> dict:
         "cost_gaps": cell["cost_gaps"],
         **{
             key: cell[key]
-            for key in ("coverage", "time_extrapolation", "memory", "bottlenecks", "node_scale")
+            for key in ("coverage", "time_extrapolation", "cache_shortfall", "storage", "memory", "bottlenecks", "node_scale")
             if key in cell
         },
     }
