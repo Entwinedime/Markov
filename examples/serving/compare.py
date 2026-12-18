@@ -19,17 +19,29 @@ def difference(predicted, measured):
     return {"delta": delta, "ape_percent": abs(signed), "signed_error_percent": signed}
 
 
-def observe(path, cell, workload, memory):
-    capture = read_json(path.parent / "capture_input.json")
+def effective_configuration(capture):
     # SGLang predicts effective server arguments. KT keeps the source configuration,
     # including the original host path for the expert weights.
-    actual = capture["server"] if capture["deployment"]["framework"] == "sglang" else capture["configuration"]
-    target = cell["configuration"]
+    return capture["server"] if capture["deployment"]["framework"] == "sglang" else capture["configuration"]
+
+
+def settings(configuration):
+    # Null optional server arguments are omitted by some native launchers. The
+    # file backend parses its options as JSON, so object order carries no meaning.
+    result = {k: v for k, v in configuration.items() if v is not None}
+    options = "hicache_storage_backend_extra_config"
+    if isinstance(result.get(options), str) and result[options]:
+        result[options] = json.loads(result[options])
+    return result
+
+
+def observe(path, cell, workload, memory):
+    capture = read_json(path.parent / "capture_input.json")
     if (
         capture.get("observe_memory", False) != memory
         or capture["deployment"] != cell["deployment"]
         or capture["workload"] != workload
-        or any(actual.get(k) != target.get(k) for k in actual.keys() | target.keys())
+        or settings(effective_configuration(capture)) != settings(cell["configuration"])
     ):
         raise ValueError(f"Different deployment, workload, configuration or observer setting: {path}")
 
@@ -108,10 +120,14 @@ def memory_domains(memory, formal, ranks):
 
 def compare(prediction, target, normal, observed=None):
     cell = next(row for row in prediction["cells"] if row["name"] == target)
+    workload = read_json(Path(prediction["manifest"]).parent / "capture_input.json")["workload"]
+    return compare_cell(cell, workload, normal, observed)
+
+
+def compare_cell(cell, workload, normal, observed=None):
     if any(rule["factor"] != 1 and rule["matched_nodes"] for rule in cell.get("node_scale", [])):
         raise ValueError("NodeScale changed operation costs. Use an unscaled prediction for accuracy scoring.")
 
-    workload = read_json(Path(prediction["manifest"]).parent / "capture_input.json")["workload"]
     samples = list(dict.fromkeys(str(Path(path).resolve()) for path in normal))
     runs = [observe(Path(path), cell, workload, False) for path in samples]
     if not runs or any(list(run) != list(runs[0]) for run in runs[1:]):
@@ -120,7 +136,7 @@ def compare(prediction, target, normal, observed=None):
     timing = normal_statistics(samples)
     predicted = cell["formal_http_sec"]
     result = {
-        "target": target,
+        "target": cell["name"],
         "prediction_status": cell["status"],
         "normal": samples,
         "timing": {**timing, "predicted_sec": predicted, **difference(predicted, timing["mean_sec"])},

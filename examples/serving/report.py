@@ -1,4 +1,4 @@
-"""Recompute HTTP and memory error summaries from the evidence paths in a CSV."""
+"""Recompute error summaries from observations, split by source relationship and model."""
 
 import argparse
 from collections import defaultdict
@@ -12,13 +12,9 @@ from compare import compare
 from markov.artifacts.request import read_json
 
 
-def scores(row):
-    # Only the input paths and labels are needed, never the exported predictions or scores.
-    prediction = read_json(Path(row["prediction_report"]))
-    normal = json.loads(row["normal_observations"])
-    observed = Path(row["observation"]) if "observation" in row else None
-    pair = compare(prediction, row["target"], normal, observed)
-    yield "http_sec", pair["timing"]["mean_sec"], pair["timing"]
+def scores(pair):
+    timing = pair["timing"]
+    yield "http_sec", timing["mean_sec"], timing
 
     for item in pair.get("memory", []):
         domain = item["domain"]
@@ -27,33 +23,62 @@ def scores(row):
         yield domain + "_bytes", item["observed_bytes"], item
 
 
-def summarize(rows):
+def distribution(items):
+    valid = [(m, r) for m, r in items if r["ape_percent"] is not None]
+    errors = sorted(r["ape_percent"] for _, r in valid)
+    actual = sum(m for m, _ in valid)
+    absolute = sum(abs(r["delta"]) for _, r in valid)
+
+    return {
+        "planned": len(items),
+        "valid": len(valid),
+        "under10": sum(e < 10 for e in errors),
+        "at_most15": sum(e <= 15 for e in errors),
+        "measured_sum": actual,
+        "absolute_error_sum": absolute,
+        "scored_wape_percent": 100 * absolute / actual if actual else None,
+        "scored_p90_percent": errors[math.ceil(0.9 * len(errors)) - 1] if errors else None,
+        "scored_max_percent": errors[-1] if errors else None,
+    }
+
+
+def summarize(pairs):
     groups = defaultdict(list)
+    for role, model, pair in pairs:
+        for metric, measured, result in scores(pair):
+            for line in (None, model):
+                groups[role, line, metric].append((measured, result))
+
+    for (role, line, metric), items in groups.items():
+        yield {"role": role, "line": line, "metric": metric, **distribution(items)}
+
+
+def recompute(rows):
+    # Read each result once for adjacent targets. Only paths and labels come
+    # from the CSV. A missing measurement is never a zero-second response.
+    previous = None
     for row in rows:
-        for metric, measured, result in scores(row):
-            for line in (None, row["line"]):
-                groups[row["panel"], line, metric].append((measured, result))
+        normal = json.loads(row["normal_observations"] or "[]")
+        if not normal:
+            continue
 
-    for (panel, line, metric), items in groups.items():
-        valid = [(m, r) for m, r in items if r["ape_percent"] is not None]
-        errors = sorted(r["ape_percent"] for _, r in valid)
-        actual = sum(m for m, _ in valid)
-        absolute = sum(abs(r["delta"]) for _, r in valid)
+        path = Path(row["prediction_report"])
+        if path != previous:
+            prediction = read_json(path)
+            previous = path
 
-        yield {
-            "panel": panel,
-            "line": line,
-            "metric": metric,
-            "planned": len(items),
-            "valid": len(valid),
-            "under10": sum(e < 10 for e in errors),
-            "at_most15": sum(e <= 15 for e in errors),
-            "measured_sum": actual,
-            "absolute_error_sum": absolute,
-            "scored_wape_percent": 100 * absolute / actual if actual else None,
-            "scored_p90_percent": errors[math.ceil(0.9 * len(errors)) - 1] if errors else None,
-            "scored_max_percent": errors[-1] if errors else None,
-        }
+        observed = Path(row["observation"]) if row.get("observation") else None
+        yield row["role"], row["line"], compare(prediction, row["target"], normal, observed)
+
+
+def write_rows(stream, rows):
+    records = iter(rows)
+    first = next(records, None)
+    if first is not None:
+        writer = csv.DictWriter(stream, fieldnames=first, lineterminator="\n")
+        writer.writeheader()
+        writer.writerow(first)
+        writer.writerows(records)
 
 
 if __name__ == "__main__":
@@ -62,9 +87,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     with args.cells.open(encoding="utf-8-sig", newline="") as source:
-        results = list(summarize(csv.DictReader(source)))
-
-    if results:
-        writer = csv.DictWriter(sys.stdout, fieldnames=results[0], lineterminator="\n")
-        writer.writeheader()
-        writer.writerows(results)
+        write_rows(sys.stdout, summarize(recompute(csv.DictReader(source))))

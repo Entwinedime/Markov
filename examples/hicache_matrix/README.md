@@ -8,7 +8,7 @@
 先准备项目的 modeling、SGLang 镜像和 Release 程序。模型目录必须能由本机 Docker 读取；
 当前配方用于 Qwen3-32B/BF16/TP2、Ascend 910B3、串行 eager/FIA，不代表其他部署已验证。
 
-从仓库根目录先预览，再启动原始面板：
+从仓库根目录先预览，再启动程序生成的前缀回访实验：
 
 ```bash
 examples/hicache_matrix/run.sh --model /path/to/Qwen3-32B \
@@ -18,7 +18,7 @@ examples/hicache_matrix/run.sh --model /path/to/Qwen3-32B \
   --output data/hicache_matrix --devices 0 1
 ```
 
-默认原始面板为 5 配置 × 3 workload，每个 base 预测其余四配置，共 60 cross；15 self 单列。
+默认配方为 5 配置 × 3 workload，每个 base 预测其余四配置，共 60 cross；15 self 单列。
 只需 15 份 base profile，正常真值也按 15 个配置/workload 条件共享，不逐 cross 重采。
 正常测量默认各重复三次；`--repetitions 1` 可以先取得初步全表，单次样本不提供稳定性证据。
 报告另列满足重复次数的正常条件数；cross、self 或要求的正常重复未完成时，运行仍标为未完成。
@@ -35,16 +35,16 @@ normal_repetitions_by_workload 可按 workload、配置名预定参考条件的�
 配置填原生 CPU 线程、线程池和驻留专家参数，workload_inputs 提供已编码请求，保持 HiCache 设置为空。
 每个 base 自动附带同配置预测，计入报告和正常复用；不为减少这些纯预测另建 KT 专用编排。
 
-扩展到完整面板，使用同一输出继续运行：
+要把更多缓存配置和 ShareGPT 请求放进同一次比较，使用同一输出继续运行：
 
 ```bash
 examples/hicache_matrix/run.sh --model /path/to/Qwen3-32B \
   --output data/hicache_matrix --devices 0 1 --panel all
 ```
 
-完整声明为原始 60、扩展 72、留出确认 54，共 186 cross，另有 33 self。
+使用全部配方时可得到 186 条跨配置预测和 33 条同配置预测。这些数量只描述配方规模。对外登记在 [Markov 推理场景池](../../docs/design/user_contract.md#markov-推理场景池)，不同基准的预测可共享目标实测。
 需要 33 份 base profile、99 个正常条件；同一已完成采集会复用。
-扩展面板结合更多 HiCache 配置和 ShareGPT 开发负载，确认面板使用不同会话。
+ShareGPT 的开发和确认请求来自不同会话。
 这是重建后的复现实验：手工负载保留原输入顺序；ShareGPT 重新选样，固定生成数量，不强制生成相同内容，不能直接沿用旧分数。
 
 ## 实际顺序与恢复
