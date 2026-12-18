@@ -8,7 +8,7 @@ from pathlib import Path
 from statistics import mean
 
 from markov.adapters.ascend.memory_calibration import MemoryEstimate
-from markov.adapters.ktransformers.capture import KV_POOL_DEFAULTS
+from markov.adapters.ktransformers.capture import DEFAULT_CHUNK_SIZE, KV_POOL_DEFAULTS
 
 
 def _weights(path: Path, experts: int) -> tuple[int, int]:
@@ -235,13 +235,25 @@ def estimate_memory(cell: dict, evidence: list[dict]) -> dict:
     )
     estimate.basis.update(gguf_file_bytes=layout["gguf_file_bytes"], packed_expert_bytes=layout["packed_expert_bytes"])
 
-    # LLAMA_MOE_TP.load_weights aliases GGUF for one pool. Multiple NUMA
-    # pools copy disjoint slices of every expert, including NPU-resident ones.
+    _project_host(estimate, config, layout)
+    _project_device(estimate, resident, config)
+    return estimate.report()
+
+
+def _project_host(estimate: MemoryEstimate, config: dict, layout: dict) -> None:
+    # One pool aliases GGUF. Multiple pools own disjoint expert slices,
+    # plus separate output buffers shared across layers. Virtual workspace
+    # size is not resident memory, so transfer a simultaneous PSS sample.
+    pools = config["kt_threadpool_count"]
+    chunk = config.get("chunked_prefill_size", DEFAULT_CHUNK_SIZE)
     copy = estimate.host_lower_bound or 0
-    points = {}
+    groups = {}
     for entry in estimate.evidence:
-        if (pools == 1) != (entry["configuration"]["kt_threadpool_count"] == 1):
+        measured = entry["configuration"]
+        count = measured["kt_threadpool_count"]
+        if (pools == 1) != (count == 1) or measured.get("chunked_prefill_size", DEFAULT_CHUNK_SIZE) != chunk:
             continue
+
         for sample in entry["samples"]:
             host = sample["host"]
             if not host or host["resident_anon_bytes"] < copy or not host["resident_file_bytes"]:
@@ -252,7 +264,14 @@ def estimate_memory(cell: dict, evidence: list[dict]) -> dict:
                 "temporary_processes": host["helper_bytes"],
             }
             parts["service_and_workspace"] = host["peak_bytes"] - sum(parts.values())
-            estimate.observe(points, sample["max_prefill_tokens"], parts)
-    estimate.project_host(points)
-    _project_device(estimate, resident, config)
-    return estimate.report()
+            estimate.observe(groups.setdefault(count, {}), sample["max_prefill_tokens"], parts)
+
+    if not groups:
+        estimate.issues.append("No KT host samples with the same GGUF ownership and prefill chunk size")
+        return
+
+    count = min((n for n in groups if n >= pools), default=max(groups))
+    if count != pools:
+        estimate.extrapolation.add(f"Host workspace transferred from {count} NUMA pools")
+    estimate.basis.update(host_sample_pools=count, chunked_prefill_size=chunk)
+    estimate.project_host(groups[count])

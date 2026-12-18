@@ -16,6 +16,7 @@ from markov.adapters.ktransformers.probe import TIMING_SCOPE
 
 
 KV_POOL_DEFAULTS = {"page_size": 128, "mem_fraction_static": 0.81}
+DEFAULT_CHUNK_SIZE = 32768
 
 
 def auxiliary_mounts(configuration):
@@ -77,7 +78,7 @@ def server_arguments(deployment, configuration, *, calibration=False):
         "disable_overlap_schedule": True,
         "context_length": 65536,
         "max_prefill_tokens": 65535,
-        "chunked_prefill_size": 32768,
+        "chunked_prefill_size": DEFAULT_CHUNK_SIZE,
         "watchdog_timeout": 18000,
         "kt_method": "LLAMAFILE",
         "kt_max_deferred_experts_per_token": 0,

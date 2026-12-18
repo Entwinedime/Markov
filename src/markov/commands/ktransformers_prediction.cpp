@@ -33,10 +33,23 @@ nlohmann::json prediction_report(const adapters::ktransformers::PreparedPredicti
         if (batch.iteration == 0) prefill_tokens.push_back(batch.query_tokens);
     const auto maximum_query = std::ranges::max(prefill_tokens);
 
+    const auto & envelope = input.resource_envelope;
     for (const auto & target : input.targets) {
+        Json resources{
+            {                "cpu_threads",                     target.cpu_threads },
+            {                 "numa_pools",                      target.numa_pools },
+            { "resident_experts_per_layer",                target.resident_experts },
+            { "native_cpu_binding_checked", envelope.contains("numa_core_cpu_ids") }
+        };
+        if (target.cpu_threads % target.numa_pools == 0) resources["threads_per_pool"] = target.cpu_threads / target.numa_pools;
+        if (envelope.contains("memory_limit_bytes") && !envelope.at("memory_limit_bytes").is_null())
+            resources["host_memory_reserved_bytes"] = envelope.at("memory_limit_bytes");
+        if (!envelope.contains("numa_core_cpu_ids"))
+            resources["binding_issue"] = "Physical cores per NUMA node were not captured. Recapture the base before recommending this placement.";
+
         if (target.infeasible) {
             cells.push_back({
-                {                  "name",                                target.name                                          },
+                {                  "name",                                                                          target.name },
                 {            "deployment",                                                                     input.deployment },
                 {         "configuration",                                                                 target.configuration },
                 {                "status",                                                                "resource_infeasible" },
@@ -47,11 +60,7 @@ nlohmann::json prediction_report(const adapters::ktransformers::PreparedPredicti
                 {             "cost_gaps",                                                                        Json::array() },
                 {              "coverage",                                                                       Json::object() },
                 {      "sampling_context", { { "configuration", target.configuration }, { "max_query_tokens", maximum_query } } },
-                {  "resource_reservation",
-                 { { "cpu_threads", target.cpu_threads },
-                 { "numa_pools", target.numa_pools },
-                 { "resident_experts_per_layer", target.resident_experts },
-                 { "native_cpu_binding_checked", input.resource_envelope.contains("numa_core_cpu_ids") } }                     },
+                {  "resource_reservation",                                                                            resources },
                 {           "work_layout",                                                                       Json::object() },
                 {              "requests",                                                                        Json::array() },
                 {            "node_scale",                                                                        Json::array() },
@@ -119,14 +128,6 @@ nlohmann::json prediction_report(const adapters::ktransformers::PreparedPredicti
             {    "configuration", target.configuration },
             { "max_query_tokens",        maximum_query }
         };
-        Json resources{
-            {                "cpu_threads",                                    target.cpu_threads },
-            {                 "numa_pools",                                     target.numa_pools },
-            { "resident_experts_per_layer",                               target.resident_experts },
-            { "native_cpu_binding_checked", input.resource_envelope.contains("numa_core_cpu_ids") }
-        };
-        if (input.resource_envelope.contains("memory_limit_bytes") && !input.resource_envelope.at("memory_limit_bytes").is_null())
-            resources["host_memory_reserved_bytes"] = input.resource_envelope.at("memory_limit_bytes");
         cells.push_back({
             { "name", target.name },
             { "deployment", input.deployment },

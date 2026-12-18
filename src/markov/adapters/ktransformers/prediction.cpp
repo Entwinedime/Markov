@@ -40,11 +40,16 @@ std::optional<std::string> binding_issue(const Json & resources, std::size_t thr
     for (std::size_t pool = 0; pool < pools; ++pool) {
         const auto node = std::to_string(pool);
         const auto count = threads / pools;
-        if (!topology.contains(node) || topology.at(node).size() < count)
-            return "KT NUMA pool " + node + " has fewer physical cores than the native worker count";
-        for (std::size_t index = 0; index < count; ++index)
-            if (!allowed.contains(topology.at(node).at(index).get<std::size_t>()))
-                return "KT NUMA pool " + node + " cannot bind its native workers within the captured CPU set";
+        if (!topology.contains(node)) return "KT NUMA node " + node + " was not found in the base topology";
+
+        // The native launcher takes a prefix of physical cores. It does not
+        // skip disallowed cores or borrow spare cores from another node.
+        const auto & cores = topology.at(node);
+        std::size_t available = 0;
+        while (available < cores.size() && allowed.contains(cores.at(available).get<std::size_t>())) ++available;
+        if (count > available)
+            return "KT NUMA pool " + node + " needs " + std::to_string(count) + " workers but can bind only " + std::to_string(available)
+                   + " leading physical cores. Reduce threads or use more pools.";
     }
     return std::nullopt;
 }
