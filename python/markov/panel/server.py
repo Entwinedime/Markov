@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from markov.artifacts.performance import PerformanceData, maintenance_document
 from markov.artifacts.request import PredictionRequest, read_json
 from markov.artifacts.workload import Workload
-from markov.artifacts.writing import prediction_fields, write_json, write_rows
+from markov.artifacts.writing import prediction_fields, selection_fields, write_json, write_rows
 from markov.workflow.planning import plan_prediction
 from markov.workflow.search import SearchPolicy
 from markov.workflow.tasks import Tasks, task_lock
@@ -25,14 +25,19 @@ ASSETS = Path(__file__).resolve().parent
 ROOT = ASSETS.parents[2]
 
 
-def result_csv(rows: list[dict]) -> bytes:
+def result_csv(report: dict) -> bytes:
     """The JSON export retains the complete trace and per-request evidence."""
+    rows = report.get("candidates", report.get("cells", []))
+    choices = selection_fields(report)
+
     def records():
         for row in rows:
             deployment = row.get("deployment", {})
             resources = row.get("resource_reservation", {})
+            layout = row.get("work_layout", {})
+            name = row["name"]
             yield {
-                "name": row["name"],
+                "name": name,
                 **prediction_fields(row),
                 "framework": deployment.get("framework"),
                 "tensor_parallel": deployment.get("tensor_parallel"),
@@ -42,12 +47,16 @@ def result_csv(rows: list[dict]) -> bytes:
                 "native_cpu_binding_checked": resources.get("native_cpu_binding_checked"),
                 "binding_issue": resources.get("binding_issue"),
                 "resident_experts_per_layer": resources.get("resident_experts_per_layer"),
-                "cpu_experts_per_layer": row.get("work_layout", {}).get("cpu_experts_per_layer"),
+                "cpu_experts_per_layer": layout.get("cpu_experts_per_layer"),
+                "formal_prefill": layout.get("formal_prefill"),
+                "formal_decode": layout.get("formal_decode"),
+                "full_token_capacity": row.get("memory", {}).get("basis", {}).get("full_token_capacity"),
                 "formal_http_sec": row.get("formal_http_sec"),
                 "predicted_sec": row.get("predicted_sec"),
                 "hourly_cost_units": row.get("hourly_cost_units"),
                 "window_cost_units": row.get("window_cost_units"),
                 "node_scale": row.get("node_scale") or None,
+                **choices.get(name, {}),
             }
 
     stream = io.StringIO()
@@ -234,9 +243,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.download(path)
                 elif export == "csv":
                     result = self.server.tasks.detail(identity)["result"]
-                    rows = result.get("candidates", result.get("cells", []))
                     self.send(
-                        result_csv(rows),
+                        result_csv(result),
                         content_type="text/csv; charset=utf-8",
                         filename="results.csv",
                     )

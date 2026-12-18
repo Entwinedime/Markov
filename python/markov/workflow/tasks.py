@@ -10,6 +10,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -91,7 +92,9 @@ class Tasks:
     def state(self, identity: str) -> dict:
         path = self.path(identity) / "task.json"
         row = read_json(path)
-        row["alive"] = row.get("pid") is not None and process_identity(row["pid"]) == row.get("process_identity")
+        row["alive"] = (
+            row.get("process_identity") is not None and process_identity(row["pid"]) == row["process_identity"]
+        )
         if not row["alive"] and row["status"] not in FINISHED:
             row["status"] = "interrupted"
         if row["alive"] and (path.parent / "stop.requested").exists():
@@ -176,20 +179,26 @@ class Tasks:
             row.pop("result", None)
             row.pop("summary", None)
             write_json(directory / "task.json", row)
+            threading.Thread(target=process.wait, daemon=True).start()
         return self.state(identity)
 
     def stop(self, identity: str) -> dict:
         row = self.state(identity)
-        if row["alive"]:
+        if row["alive"] and row["status"] not in FINISHED:
+            directory = self.path(identity)
             try:
-                with (self.path(identity) / "stop.requested").open("x") as stream:
+                with (directory / "stop.requested").open("x") as stream:
                     stream.write(str(time.time()))
             except FileExistsError:
                 return row
-            try:
-                os.kill(row["pid"], signal.SIGINT)
-            except ProcessLookupError:
-                pass
+
+            # A starting worker will see the marker inside its shutdown handler.
+            # Interrupting Python while it imports modules loses the final state.
+            if read_json(directory / "task.json")["status"] == "running":
+                try:
+                    os.kill(row["pid"], signal.SIGINT)
+                except ProcessLookupError:
+                    pass
         return self.state(identity)
 
     def result_path(self, identity: str) -> Path | None:
@@ -226,9 +235,12 @@ def run_task(directory: Path, identity: str) -> None:
     output = tasks.path(identity)
     with task_lock(output / "run.lock", blocking=True):
         row = read_json(output / "task.json")
-        row["status"] = "running"
-        write_json(output / "task.json", row)
         try:
+            row["status"] = "running"
+            write_json(output / "task.json", row)
+            if (output / "stop.requested").exists():
+                raise KeyboardInterrupt
+
             if row["action"] == "predict":
                 from markov.workflow.prediction import predict
 

@@ -29,6 +29,21 @@ function showPoolResult(card, scene, point) {
             : ` · 误差 ${point.ape_percent.toFixed(2)}%`;
     text(card, "p", "基准 · " + point.base);
     text(card, "p", result + " · " + reference + error);
+    if (point.selection) {
+        const choice = point.selection;
+        const marks = [
+            [choice.baseline === point.target, "比较起点"],
+            [choice.ties_fastest || choice.fastest === point.target, "最快"],
+            [choice.within_tolerance, "时间同档"],
+            [choice.selected === point.target, "满足约束的首选"],
+            [choice.thread_only_recommended === point.target, "只调线程的建议"],
+            [choice.recommended === point.target, choice.objective === "minimum_time" ? "综合建议" : "预算内最快"],
+        ].filter(([match]) => match).map(([, label]) => label);
+        const state = labels[choice.ranking_status] || choice.ranking_status;
+        text(card, "p", ["搜索", state, ...marks].join(" · "));
+        if (choice.ranking_issue && point.issue !== choice.ranking_issue) text(card, "p", choice.ranking_issue, "notice");
+        rawDetails(card, "查看选点规则与来源", choice);
+    }
     if (point.leading_critical_ns) {
         const leading = operationLabels[point.leading_stage] || point.leading_stage;
         const scope = scopeLabels[point.leading_scope];

@@ -118,6 +118,14 @@ function targetDetails(box, rows, selected) {
         const row = rows[select.selectedIndex];
         memoryDetails(text(details, "div", ""), row.memory);
         pathDetails(text(details, "div", ""), row);
+        if (row.work_layout?.formal_prefill) {
+            const block = text(details, "div", "");
+            text(block, "h3", "正式请求的专家分工");
+            for (const [phase, data] of [["输入", row.work_layout.formal_prefill], ["生成", row.work_layout.formal_decode]]) {
+                text(block, "p", `${phase}共 ${data.calls} 次前向，最长上下文 ${data.max_context_tokens} 个 token。CPU 处理 ${data.cpu_token_expert_pairs} 次专家分派，NPU 处理 ${data.npu_token_expert_pairs} 次。单层一次调用中最忙的 CPU 专家接收 ${data.max_tokens_per_cpu_expert} 个 token。`);
+            }
+            text(block, "p", "沿用基准的路由。只预测完整前向的耗时，内部计算、传输与等待可能重叠。", "hint");
+        }
     };
     select.onchange();
 }
@@ -167,7 +175,22 @@ function results(box, report) {
     });
     select.value = report.baseline || rows[0]?.name || "";
     baselineLabel.append(select);
-    if (report.selected !== undefined)
+    if (report.objective === "minimum_time" && report.tied_fastest) {
+        const explain = (name) => {
+            const row = rows.find((entry) => entry.name === name);
+            if (!row) return "无可行结果";
+            const change = row.reduction_vs_baseline;
+            const delta = change == null ? "" : `，相对 ${report.baseline} ${change < 0 ? "多" : "少"}用 ${Math.abs(change * 100).toFixed(2)}%`;
+            return `${name}（${row.predicted_sec.toFixed(3)} 秒${delta}）`;
+        };
+        text(box, "p", `资源限制内最快为 ${report.tied_fastest.join("、") || "无"}。同时满足时间上限的最短方案为 ${explain(report.selected)}。`);
+        if (report.thread_only) text(box, "p", `只调线程时建议 ${explain(report.thread_only.recommended)}。`);
+        text(box, "p", `综合建议为 ${explain(report.recommended)}。允许比最快多用 ${Number((100 * report.time_tolerance).toFixed(3))}% 的时间。`);
+        if (report.near_fastest.length > 1)
+            text(box, "p", `同档候选有 ${report.near_fastest.join("、")}。依次优先节省线程、线程池和驻留专家名额。`, "hint");
+        if (report.status === "incomplete") text(box, "p", "部分候选缺少依据，以上比较仅对可排序项有效。", "notice");
+        text(box, "p", "正式服务峰值与 KV 容量为估计值。上线前请另查启动占用及实际分配。", "hint");
+    } else if (report.selected !== undefined)
         text(
             box,
             "p",
@@ -184,7 +207,7 @@ function results(box, report) {
             head = document.createElement("tr");
         [
             "配置",
-            ...(kt ? ["CPU 线程", "NUMA 池", "NPU 驻留／CPU 卸载专家（每层）"] : ["TP"]),
+            ...(kt ? ["CPU 线程", "NUMA 池", "NPU 驻留／CPU 卸载专家（每层）", "完整 KV 容量（token）"] : ["TP"]),
             "状态",
             "完整 HTTP（秒）",
             "相对基准",
@@ -204,7 +227,7 @@ function results(box, report) {
             [
                 row.name,
                 ...(kt
-                    ? [work.cpu_threads ?? "—", work.numa_pools ?? "—", `${work.resident_experts_per_layer ?? "—"}／${work.cpu_experts_per_layer ?? "—"}`]
+                    ? [work.cpu_threads ?? "—", work.numa_pools ?? "—", `${work.resident_experts_per_layer ?? "—"}／${work.cpu_experts_per_layer ?? "—"}`, row.memory?.basis?.full_token_capacity ?? "—"]
                     : [row.deployment?.tensor_parallel ?? "—"]),
                 labels[row.status] || row.status,
                 number(seconds),
@@ -227,7 +250,7 @@ function results(box, report) {
         "表中是正式 HTTP 窗口的预测。横线表示缺少依据。没有配对实测时无法判断误差，预测峰值也不能保证服务能启动。",
         "hint",
     );
-    if (rows.length) targetDetails(box, rows, report.selected);
+    if (rows.length) targetDetails(box, rows, report.recommended || report.selected);
     if (report.qualification)
         text(
             box,

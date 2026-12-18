@@ -223,10 +223,11 @@
                     </label>
                 </details>
                 <details id="search-section">
-                    <summary>搜索约束与七项资源价格</summary>
+                    <summary>时间、资源上限与可选报价</summary>
                     <p class="hint">
-                        只扫描下方已经声明的有限候选。价格是自行声明的相对权重，不是市场报价；缺成本时结果不作为完整推荐。
-                        非 KV 显存预留按 base 每卡填写，需覆盖权重和工作缓冲；跨 TP 时自动调整权重部分，示例预留请按部署修改。
+                        只比较已列出的目标。KT 用 minimum_time。资源上限可填线程、线程池和主机及单卡服务峰值（字节）。
+                        minimum_kv_tokens 限定最少的完整 KV 容量。time_tolerance 填 0.04 表示允许比最快多用 4% 的时间，以换取更低的资源占用。
+                        HiCache 用 minimum_cost。七项价格由用户声明，仅作相对比较。非 KV 显存预留按基准每卡填写，需覆盖权重和工作缓冲。
                     </p>
                     <textarea
                         id="policy"

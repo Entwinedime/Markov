@@ -50,6 +50,38 @@ def prediction_fields(row: dict) -> dict:
     }
 
 
+def selection_fields(report: dict) -> dict[str, dict]:
+    """One compact view of the search decision for both pool and panel exports."""
+    common = {
+        key: report.get(key)
+        for key in (
+            "objective",
+            "baseline",
+            "selected",
+            "recommended",
+            "fastest",
+            "resource_limits",
+            "minimum_kv_tokens",
+            "maximum_time_sec",
+            "time_tolerance",
+        )
+    }
+    common["thread_only_recommended"] = report.get("thread_only", {}).get("recommended")
+    tied = set(report.get("tied_fastest", []))
+    near = set(report.get("near_fastest", []))
+    return {
+        item["name"]: {
+            **common,
+            "ranking_status": item["status"],
+            "ranking_issue": item.get("issue"),
+            "ties_fastest": item["name"] in tied if "tied_fastest" in report else None,
+            "within_tolerance": item["name"] in near if "near_fastest" in report else None,
+            "reduction_vs_baseline": item.get("reduction_vs_baseline"),
+        }
+        for item in report.get("candidates", [])
+    }
+
+
 def write_rows(stream, rows) -> None:
     records = iter(rows)
     first = next(records, None)
@@ -60,7 +92,11 @@ def write_rows(stream, rows) -> None:
     writer = csv.DictWriter(stream, fieldnames=first, lineterminator="\n")
     writer.writeheader()
     for row in chain((first,), records):
-        writer.writerow({
-            key: json.dumps(value, ensure_ascii=False, allow_nan=False) if isinstance(value, (list, dict)) else value
-            for key, value in row.items()
-        })
+        writer.writerow(
+            {
+                key: json.dumps(value, ensure_ascii=False, allow_nan=False)
+                if isinstance(value, (list, dict))
+                else value
+                for key, value in row.items()
+            }
+        )

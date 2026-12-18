@@ -402,7 +402,7 @@ async function detail() {
     box.replaceChildren();
     text(box, "h2", `${row.title} · ${labels[row.status] || row.status}`);
     const phase = row.progress?.phase;
-    if (phase)
+    if (phase && row.alive)
         text(
             box,
             "p",

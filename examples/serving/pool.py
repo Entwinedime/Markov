@@ -11,7 +11,7 @@ from report import add_contrasts, by_target, summarize
 
 from markov.artifacts.request import PredictionRequest, read_json, required_text
 from markov.artifacts.workload import Workload
-from markov.artifacts.writing import prediction_fields, write_json, write_rows
+from markov.artifacts.writing import prediction_fields, selection_fields, write_json, write_rows
 
 
 def identity(value):
@@ -97,6 +97,25 @@ class ScenarioPool:
         if targets != {c["name"] for c in cells} or not associations.keys() <= targets:
             raise ValueError(f"Unmatched target names for {path}")
 
+        choices = {}
+        if entry.get("search_report"):
+            search_path = (directory / entry["search_report"]).resolve()
+            search = read_json(search_path)
+            ordered = {row["name"]: row for row in search["candidates"]}
+            if (
+                Path(search["prediction_report"]) != result
+                or ordered.keys() != targets
+                or any(
+                    ordered[c["name"]]["predicted_sec"] != c["formal_http_sec"]
+                    or ordered[c["name"]].get("memory") != c.get("memory")
+                    for c in cells
+                )
+            ):
+                raise ValueError(f"Search and prediction outputs do not match: {search_path}")
+            choices = selection_fields(search)
+            for choice in choices.values():
+                choice["report"] = str(search_path)
+
         prepared_state = prepared["kernel_cache_initial_state"]
         for cell in cells:
             if any(rule["factor"] != 1 and rule["matched_nodes"] for rule in cell.get("node_scale", [])):
@@ -111,9 +130,9 @@ class ScenarioPool:
             if not cases:
                 raise ValueError(f"Empty measurement group: {name}")
             for case in cases:
-                self.add(entry, directory, path, manifest, prepared_state, result, cell, case)
+                self.add(entry, directory, path, manifest, prepared_state, result, cell, case, choices.get(name))
 
-    def add(self, entry, directory, path, manifest, boundary, result, cell, observed):
+    def add(self, entry, directory, path, manifest, boundary, result, cell, observed, choice):
         if path not in self.inputs:
             self.inputs[path] = PredictionRequest.load(path)
         if manifest not in self.sources:
@@ -178,6 +197,7 @@ class ScenarioPool:
             "request": str(path),
             "manifest": str(manifest),
             "prediction_report": str(result),
+            "selection": choice,
             "purpose": entry["purpose"],
             **prediction_fields(cell),
             "normal_observations": pair.get("normal", []),
