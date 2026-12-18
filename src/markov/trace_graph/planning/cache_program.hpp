@@ -56,6 +56,12 @@ struct CacheCopyResult {
     graph::NodeId published;
 };
 
+// Pressure at the failed allocation, before outstanding file workers drain.
+struct CacheShortfall {
+    std::size_t request, required, available, free_host;
+    std::size_t pending_writes, undrained_write_count, reserved_reads;
+};
+
 // Cache/storage, known compute and interpreted native controls share one clock.
 // Component completion does not qualify the full request or all cross-stream dependencies.
 class CacheProgram final : public Program, public RequestControls {
@@ -79,6 +85,7 @@ public:
     const std::vector<CacheRequestResult> & requests() const { return requests_; }
     const std::vector<CacheCopyResult> & completed_copies() const { return completed_copies_; }
     const std::optional<std::string> & issue() const { return issue_; }
+    const std::optional<CacheShortfall> & shortfall() const { return shortfall_; }
     const PreparationCache & preparations() const { return preparations_; }
     std::size_t backups() const { return backups_; }
     std::size_t loads() const { return loads_; }
@@ -239,6 +246,7 @@ private:
     std::optional<EvictionBatch> eviction_;
     std::optional<RadixId> host_pin_;
     std::optional<std::string> issue_;
+    std::optional<CacheShortfall> shortfall_;
     std::optional<graph::NodeId> cause_;
     std::optional<graph::NodeId> client_pacing_;
     std::size_t request_ = 0;

@@ -85,6 +85,13 @@ RegionCompute::RegionCompute(const source::SourceContext & source, std::vector<R
         frame.has_result = result.processed.has_value();
         frame.publishes = phase == Phase::Prefill && result.processed && !result.processed->finished_after.front();
         frame.sends = !result.final_sends.empty() && (backend_.transfer_source_control || rank == 0);
+        frame.retires = result.processed && !result.processed->finished_before.front() && result.processed->finished_after.front();
+
+        prefill_.expected += frame.publishes;
+        sends_.expected += frame.sends;
+        ++outputs_.expected;
+        finished_.expected += 2 + frame.has_result;
+
         if (before) frames_[*before].next = id;
         else roots_.push_back(id);
         previous[description.caller] = id;
@@ -280,7 +287,12 @@ void RegionCompute::prepare(ProgramRuntime & runtime, std::size_t id) {
     frame.prepare_return = work("prepare", "caller_blocking_interval");
     frame.batch_cpu = work("batch", "input_ready_thread_cpu");
     frame.batch_stream = work("batch", "current_stream_interval");
-    frame.batch_return = work("batch", "input_ready_caller_interval");
+
+    // Rebuilt decode turns have symmetric callers. Project the group's last
+    // return on their parallel wall-time ports, without adding a second wait.
+    // Replayed turns already retain the source's rank-specific control gaps.
+    const bool symmetric = !backend_.transfer_source_control && backend_.participants > 1 && frame.phase == Phase::Decode;
+    frame.batch_return = work("batch", symmetric ? "input_ready_group_interval" : "input_ready_caller_interval");
     frame.result_cpu = work("result", "thread_cpu");
     frame.result_cpu.kind.implementation = backend_.result_implementation;
     const auto & result = source_.frame_result(frame.description.source_frame)->processed;
@@ -394,12 +406,12 @@ void RegionCompute::advance(ProgramRuntime & runtime, std::size_t id) {
         frame.next_started = true;
         queues_.callers.acquire(runtime, frame.caller, owner_, action(ActionKind::Granted, *frame.next), ports.submitted);
     }
-    if (frame.has_result && !frame.result_requested && ports.submitted
-        && (!frame.previous || !frames_[*frame.previous].has_result || stats_.frames[*frame.previous].callers_completed)
-        && (!frame.overlap || !frame.next || stats_.frames[*frame.next].submitted)) {
+    // Only the last overlapped batch has no successor to process its result.
+    // It must acquire the caller in a later scheduler turn.
+    if (frame.overlap && !frame.next && frame.has_result && !frame.result_requested && ports.submitted
+        && (!frame.previous || !frames_[*frame.previous].has_result || stats_.frames[*frame.previous].callers_completed)) {
         frame.result_requested = true;
-        const auto cause = frame.overlap && frame.next ? stats_.frames[*frame.next].submitted : ports.submitted;
-        queues_.callers.acquire(runtime, frame.caller, owner_, action(ActionKind::ResultGranted, id), cause);
+        queues_.callers.acquire(runtime, frame.caller, owner_, action(ActionKind::ResultGranted, id), ports.submitted);
     }
 }
 
@@ -459,54 +471,17 @@ void RegionCompute::submit_result(ProgramRuntime & runtime, std::size_t id) {
     if (runtime.submit(std::move(mutation))) stats_.frames[id].callers_entry = begin;
 }
 
-graph::NodeId RegionCompute::join(ProgramRuntime & runtime, std::span<const graph::NodeId> causes, ActionKind kind) {
+// Each port fires once. Waiting for the last arrival avoids rescanning every
+// frame on each scheduling event and keeps all predecessors in the recorded DAG.
+void RegionCompute::arrive(ProgramRuntime & runtime, Join & group, graph::NodeId cause, ActionKind kind) {
+    group.arrivals.push_back(cause);
+    if (group.arrivals.size() != group.expected || issue_) return;
+
     const auto node = runtime.next_node();
     PlannedMutation mutation{ owner_, { { 0, Boundary{}, action(kind, 0) } }, {} };
-    for (const auto cause : causes) mutation.dependencies.push_back({ cause, node, graph::EdgeKind::DataDependency });
+    mutation.dependencies.reserve(group.expected);
+    for (const auto predecessor : group.arrivals) mutation.dependencies.push_back({ predecessor, node, graph::EdgeKind::DataDependency });
     runtime.submit(std::move(mutation));
-    return node;
-}
-
-void RegionCompute::finish(ProgramRuntime & runtime) {
-    std::vector<graph::NodeId> prefill, results, sends, finished;
-    bool prefill_done = true, results_done = true, sends_done = true, all_done = true;
-    for (std::size_t id = 0; id < frames_.size(); ++id) {
-        auto & frame = frames_[id];
-        const auto & ports = stats_.frames[id];
-        if (frame.publishes) {
-            prefill_done &= ports.callers_completed.has_value();
-            if (ports.callers_completed) prefill.push_back(*ports.callers_completed);
-        }
-        if (frame.sends) {
-            sends_done &= ports.sent.has_value();
-            if (ports.sent) sends.push_back(*ports.sent);
-        }
-        results_done &= ports.result_ready.has_value();
-        if (ports.result_ready) results.push_back(*ports.result_ready);
-        const bool finished_frame = ports.submitted && ports.result_ready && (!frame.has_result || ports.callers_completed);
-        all_done &= finished_frame;
-        if (finished_frame) {
-            finished.push_back(*ports.submitted);
-            finished.push_back(*ports.result_ready);
-            if (ports.callers_completed) finished.push_back(*ports.callers_completed);
-        }
-    }
-    if (!prefill_joined_ && prefill_done && !prefill.empty()) {
-        prefill_joined_ = true;
-        join(runtime, prefill, ActionKind::PrefillReady);
-    }
-    if (!results_joined_ && results_done) {
-        results_joined_ = true;
-        join(runtime, results, ActionKind::ResultsReady);
-    }
-    if (!sent_joined_ && sends_done && !sends.empty()) {
-        sent_joined_ = true;
-        join(runtime, sends, ActionKind::Sent);
-    }
-    if (!done_joined_ && all_done) {
-        done_joined_ = true;
-        join(runtime, finished, ActionKind::Done);
-    }
 }
 
 void RegionCompute::on_event(ProgramRuntime & runtime, const simulation::Event & event) {
@@ -522,28 +497,44 @@ void RegionCompute::on_event(ProgramRuntime & runtime, const simulation::Event &
     else if (kind == ActionKind::Entered) launch_frame(runtime, id, event.identity);
     else if (kind == ActionKind::Submitted) {
         stats_.frames[id].submitted = event.identity;
-        queues_.callers.release(runtime, frames_[id].caller, owner_, event.identity);
+        // A scheduler turn launches a batch and processes the pending result
+        // before receiving another request. Keep the caller across both steps.
+        const auto & frame = frames_[id];
+        const auto pending = frame.overlap ? frame.previous : std::optional(id);
+        if (pending && frames_[*pending].has_result) process_result(runtime, *pending, event.identity);
+        else queues_.callers.release(runtime, frame.caller, owner_, event.identity);
+
         advance(runtime, id);
-        if (frames_[id].previous) advance(runtime, *frames_[id].previous);
+        arrive(runtime, finished_, event.identity, ActionKind::Done);
     }
     else if (kind == ActionKind::Ready) {
         stats_.frames[id].result_ready = event.identity;
         for (const auto peer : groups_[frames_[id].group]) advance(runtime, peer);
+        arrive(runtime, outputs_, event.identity, ActionKind::ResultsReady);
+        arrive(runtime, finished_, event.identity, ActionKind::Done);
     }
     else if (kind == ActionKind::ResultGranted) process_result(runtime, id, event.identity);
-    else if (kind == ActionKind::SentFrame) stats_.frames[id].sent = event.identity;
+    else if (kind == ActionKind::SentFrame) {
+        stats_.frames[id].sent = event.identity;
+        arrive(runtime, sends_, event.identity, ActionKind::Sent);
+    }
     else if (kind == ActionKind::ResultDone) {
         stats_.frames[id].callers_completed = event.identity;
         stats_.frames[id].result_work_completed = event.identity;
         queues_.callers.release(runtime, frames_[id].caller, owner_, event.identity);
         advance(runtime, id);
         if (frames_[id].next) advance(runtime, *frames_[id].next);
+
+        // Overlap may enqueue another frame for an already-finished request.
+        // Only the iteration that transitions to finished owns the grouped free.
+        if (frames_[id].retires) ++retired_callers_;
+        if (frames_[id].publishes) arrive(runtime, prefill_, event.identity, ActionKind::PrefillReady);
+        arrive(runtime, finished_, event.identity, ActionKind::Done);
     }
     else if (kind == ActionKind::PrefillReady) prefill_result_ready_ = event.identity;
     else if (kind == ActionKind::ResultsReady) results_ready_ = event.identity;
     else if (kind == ActionKind::Sent) sent_ = event.identity;
     else if (kind == ActionKind::Done) complete_ = true;
-    if (!issue_ && !complete_) finish(runtime);
 }
 
 } // namespace markov::trace_graph::planning

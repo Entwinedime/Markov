@@ -1,7 +1,7 @@
 """Import small independent region captures; never read target scores or base traces."""
 
 from collections import defaultdict
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from collections.abc import Iterator
 from decimal import Decimal
 import json
@@ -99,6 +99,16 @@ def recipes(captured: dict) -> dict:
             if operation == "batch" and phase == "prefill" and scope == "current_stream_interval":
                 recipe["hinge"] = "query_tokens"
             result[(f"{operation}.{phase}", implementation, scope)] = recipe
+
+            if phase == "decode" and scope == "input_ready_caller_interval" and captured["deployment"]["tensor_parallel"] > 1:
+                result[("batch.decode", implementation, "input_ready_group_interval")] = {
+                    **recipe,
+                    "limitations": [
+                        *captured["limitations"],
+                        "Last caller return after the last entry. Cross-TP decode projects this endpoint "
+                        "on symmetric participants. It does not identify the slowest rank or its CPU service.",
+                    ],
+                }
     final_phases = set("prefill" if count == 1 else "decode" for count in captured["output_counts"])
     for phase in final_phases:
         for part in ("send", "tail"):
@@ -133,8 +143,34 @@ def events(path: Path, captured: dict) -> Iterator[tuple[int, dict, bool]]:
                 yield position, event, warmup
 
 
+@dataclass(frozen=True)
+class _Caller:
+    position: int
+    rank: int
+    begin_ns: int
+    end_ns: int
+    features: dict
+    warmup: bool
+
+
+def _group_response(operation: str, scope: str, rows: list[_Caller], participants: int) -> Measurement:
+    first = rows[0]
+    if len(rows) != participants or {row.rank for row in rows} != set(range(participants)):
+        raise ValueError(f"{operation} needs one observation per TP participant")
+    if any(row.features != first.features or row.warmup != first.warmup for row in rows):
+        raise ValueError(f"TP participants disagree on the work for {operation}")
+
+    # The simulation already accounts for different entry times.
+    elapsed = max(row.end_ns for row in rows) - max(row.begin_ns for row in rows)
+    if elapsed < 0:
+        raise ValueError(f"Negative group response for {operation}")
+    return Measurement(first.position, scope, operation, IMPLEMENTATION, scope, first.features, elapsed, first.warmup)
+
+
 def measurements(path: Path, captured: dict) -> Iterator[Measurement]:
     records = list(events(path, captured))
+    participants = captured["deployment"]["tensor_parallel"]
+    decode_groups = defaultdict(list)
     metadata_by_frame = {
         (event["pid"], tuple(event["args"]["request_ids"]), event["args"]["iteration"]): event["args"]["input_metadata"]
         for _, event, _ in records
@@ -185,6 +221,11 @@ def measurements(path: Path, captured: dict) -> Iterator[Measurement]:
             if device_ns < 0 or duration < 0 or wall < 0:
                 raise ValueError(f"Input metadata exceeds its batch interval: {path}, record {position}")
 
+            if participants > 1 and fields["phase"] == "decode":
+                begin = int(Decimal(event["ts"]) * 1000)
+                group = tuple(fields["request_ids"]), fields["iteration"]
+                decode_groups[group].append(_Caller(position, fields["participant"], begin, begin + wall, features, warmup))
+
         yield Measurement(
             position,
             kind[1],
@@ -222,10 +263,16 @@ def measurements(path: Path, captured: dict) -> Iterator[Measurement]:
                     warmup,
                 )
 
-    yield from control_measurements(records, captured)
+    # The last stream event can still be pending on one participant. A
+    # partial observation cannot establish the last return of the group.
+    for rows in decode_groups.values():
+        if len(rows) >= participants:
+            yield _group_response("batch.decode", "input_ready_group_interval", rows, participants)
+
+    yield from control_measurements(records, participants)
 
 
-def control_measurements(records: list, captured: dict) -> Iterator[Measurement]:
+def control_measurements(records: list, participants: int) -> Iterator[Measurement]:
     groups = defaultdict(list)
     for position, event, warmup in records:
         if not event["name"].startswith("region.control."):
@@ -242,7 +289,9 @@ def control_measurements(records: list, captured: dict) -> Iterator[Measurement]
         sample_warmup = warmup or bool(fields["features"].get("first_phase", False))
         if grouped:
             identity = part, phase, tuple(fields["request_ids"]), fields["iteration"]
-            groups[identity].append((position, event, sample_warmup, features))
+            begin = int(Decimal(event["ts"]) * 1000)
+            end = int((Decimal(event["ts"]) + Decimal(event["dur"])) * 1000)
+            groups[identity].append(_Caller(position, fields["participant"], begin, end, features, sample_warmup))
             continue
 
         duration = int(Decimal(event["dur"]) * 1000)
@@ -251,16 +300,4 @@ def control_measurements(records: list, captured: dict) -> Iterator[Measurement]
         yield Measurement(position, scope, f"control.{part}.{phase}", IMPLEMENTATION, scope, features, duration, sample_warmup)
 
     for (part, phase, _, _), rows in groups.items():
-        ranks = {row[1]["args"]["participant"] for row in rows}
-        if ranks != set(range(captured["deployment"]["tensor_parallel"])) or len(ranks) != len(rows):
-            raise ValueError("Frontend group response needs one observation per TP participant")
-        if any(row[3] != rows[0][3] for row in rows):
-            raise ValueError("Frontend participants disagree on the group work")
-
-        begin = max(int(Decimal(row[1]["ts"]) * 1000) for row in rows)
-        end = max(int((Decimal(row[1]["ts"]) + Decimal(row[1]["dur"])) * 1000) for row in rows)
-        if end < begin:
-            raise ValueError("Frontend group response has no common arrival interval")
-        scope = "controller_group_response"
-        yield Measurement(rows[0][0], scope, f"control.{part}.{phase}", IMPLEMENTATION, scope,
-                          rows[0][3], end - begin, all(row[2] for row in rows))
+        yield _group_response(f"control.{part}.{phase}", "controller_group_response", rows, participants)

@@ -67,6 +67,7 @@ public:
     std::optional<graph::NodeId> prefill_result_ready() const override { return prefill_result_ready_; }
     std::optional<graph::NodeId> results_ready() const override { return results_ready_; }
     std::optional<graph::NodeId> sent() const override { return sent_; }
+    bool grouped_release_complete() const override { return retired_callers_ == backend_.participants; }
 
 private:
     enum class ActionKind : std::uint32_t {
@@ -95,7 +96,7 @@ private:
         std::optional<graph::NodeId> caller_ready, data_ready;
         Features features;
         Work prepare_cpu, prepare_stream, prepare_return, batch_cpu, batch_stream, batch_return, result_cpu, result_tail;
-        bool overlap, has_result, publishes, sends;
+        bool overlap, has_result, publishes, sends, retires;
         bool next_started = false, result_requested = false;
         bool control_response_started = false;
     };
@@ -107,9 +108,12 @@ private:
     void advance(ProgramRuntime & runtime, std::size_t frame);
     void process_result(ProgramRuntime & runtime, std::size_t frame, graph::NodeId cause);
     void submit_result(ProgramRuntime & runtime, std::size_t frame);
-    void finish(ProgramRuntime & runtime);
+    struct Join {
+        std::size_t expected = 0;
+        std::vector<graph::NodeId> arrivals;
+    };
+    void arrive(ProgramRuntime & runtime, Join & group, graph::NodeId cause, ActionKind action);
     void identify(ProgramRuntime & runtime, PlannedMutation & mutation, const Frame & frame, std::string_view port) const;
-    graph::NodeId join(ProgramRuntime & runtime, std::span<const graph::NodeId> causes, ActionKind action);
 
     const source::SourceContext & source_;
     RegionBackend backend_;
@@ -124,7 +128,9 @@ private:
     ComputeStats stats_;
     std::optional<std::string> issue_;
     std::optional<graph::NodeId> prefill_result_ready_, results_ready_, sent_;
-    bool prefill_joined_ = false, results_joined_ = false, sent_joined_ = false, done_joined_ = false, complete_ = false;
+    Join prefill_, outputs_, sends_, finished_;
+    std::size_t retired_callers_ = 0;
+    bool complete_ = false;
 };
 
 } // namespace markov::trace_graph::planning

@@ -177,6 +177,12 @@ nlohmann::json prediction_report(const adapters::sglang::PreparedPrediction & in
             if (done && result.graph) {
                 requests.back()["start_node"] = result.graph->operation_nodes[*request.start].value();
                 requests.back()["response_node"] = result.graph->operation_nodes[*request.response].value();
+                if (request.device_pages_allocated_since_return) requests.back()["allocator_offset_pages"] = *request.device_pages_allocated_since_return;
+                if (request.pages_released) {
+                    requests.back()["released_pages"] = request.released_device_pages;
+                    requests.back()["released_ns"] = result.execution.completions_ns[*request.pages_released];
+                }
+                if (request.work_completed) requests.back()["work_completed_ns"] = result.execution.completions_ns[*request.work_completed];
             }
             if (const auto * storage = program.storage()) {
                 const auto & prefetch = storage->results()[id];
@@ -186,6 +192,7 @@ nlohmann::json prediction_report(const adapters::sglang::PreparedPrediction & in
                     {      "queried_pages",                                                           prefetch.queried_pages },
                     {    "published_pages",                                                         prefetch.published_pages },
                     {     "accepted_pages",                                                          prefetch.accepted_pages },
+                    {     "inserted_pages",                                                          prefetch.inserted_pages },
                     {        "worker_done",                                                             prefetch.worker_done },
                     {      "stopped_early",                                                           prefetch.stopped_early },
                     {          "issued_ns",                   prefetch.issued_ns ? Json(*prefetch.issued_ns) : Json(nullptr) },
@@ -244,6 +251,17 @@ nlohmann::json prediction_report(const adapters::sglang::PreparedPrediction & in
             { "requests", std::move(requests) },
             { "simulation_sec", std::chrono::duration<double>(Clock::now() - begin).count() }
         });
+        if (const auto & pressure = program.shortfall()) {
+            cells.back()["cache_shortfall"] = {
+                {                  "request", observations.requests[pressure->request].identity },
+                {    "required_device_pages",                                pressure->required },
+                {   "available_device_pages",                               pressure->available },
+                {     "available_host_pages",                               pressure->free_host },
+                { "pending_file_write_pages",                          pressure->pending_writes },
+                {    "undrained_write_count",                   pressure->undrained_write_count },
+                {  "reserved_prefetch_pages",                          pressure->reserved_reads }
+            };
+        }
         if (complete) attach_trajectory(cells.back(), result, *program.requests().back().response);
         if (const auto * storage = program.storage()) {
             const auto & stats = storage->stats();

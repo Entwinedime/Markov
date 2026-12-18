@@ -40,6 +40,9 @@ public:
     const std::array<std::optional<graph::NodeId>, 4> & completion_frontier() const { return completion_frontier_; }
     const std::vector<PrefetchResult> & results() const { return results_; }
     const StorageStats & stats() const { return stats_; }
+    std::size_t reserved_read_pages() const { return reserved_pages_; }
+    std::size_t pending_write_pages() const;
+    std::size_t undrained_write_count() const { return acknowledged_writes_.size(); }
 
 private:
     enum class ActionKind : std::uint32_t {

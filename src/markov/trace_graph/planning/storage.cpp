@@ -252,6 +252,12 @@ void Storage::stop(ProgramRuntime & runtime, std::size_t request, std::optional<
     runtime.submit(std::move(mutation));
 }
 
+std::size_t Storage::pending_write_pages() const {
+    std::size_t pages = 0;
+    for (const auto & [id, write] : writes_) pages += write.pages.size();
+    return pages;
+}
+
 void Storage::drain_controls() {
     // Worker completion and controller reclamation are different events.
     for (const auto buffer : retired_buffers_) {

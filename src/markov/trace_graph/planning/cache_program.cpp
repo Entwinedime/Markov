@@ -402,13 +402,23 @@ void CacheProgram::admit(ProgramRuntime & runtime, RadixId prefix, const Pending
 
     // The native prefill allocator checks query length plus its page headroom,
     // even when the exact extension would fit. Reclamation changes later hits.
-    const auto room = make_device_room(runtime, std::max(active_pages - device_pages, allocation_pages));
+    const auto required = std::max(active_pages - device_pages, allocation_pages);
+    const auto room = make_device_room(runtime, required);
     if (room != RoomStatus::Ready) {
         const bool pending_compute = std::ranges::any_of(running_, [](const RunningRequest & request) {
             return request.compute || request.final_publication || request.prefix_publication;
         });
         // File workers cannot grant an extra synchronous allocator retry.
-        if (room == RoomStatus::Unavailable && copies_.empty() && !pending_compute) issue_ = "device_capacity_unavailable";
+        if (room == RoomStatus::Unavailable && copies_.empty() && !pending_compute) {
+            issue_ = "device_capacity_unavailable";
+            shortfall_ = CacheShortfall{ request_,
+                                         required,
+                                         cache_.available_pages(Tier::Device),
+                                         cache_.available_pages(Tier::Host),
+                                         storage_ ? storage_->pending_write_pages() : 0,
+                                         storage_ ? storage_->undrained_write_count() : 0,
+                                         storage_ ? storage_->reserved_read_pages() : 0 };
+        }
         wait_for_progress(runtime);
         return;
     }
@@ -732,6 +742,22 @@ void CacheProgram::on_event(ProgramRuntime & runtime, const simulation::Event & 
         if (!requests_[request].response && running.compute->sent()) {
             cause_ = running.compute->sent();
             commit(runtime, request);
+        }
+
+        // The prefix now owns its committed pages. Return unused tail and
+        // duplicate pages after the native free group and outstanding stream
+        // writes, independently of a later discarded result on the caller.
+        if (running.committed && running.outputs_ready && running.compute->grouped_release_complete()) {
+            const auto pages = cache_.buffer_pages(*running.buffer);
+            if (pages) {
+                cache_.trim(*running.buffer, 0);
+                requests_[request].released_device_pages += pages;
+                requests_[request].pages_released = event.identity;
+                if (waiting_) {
+                    cause_ = event.identity;
+                    advance(runtime);
+                }
+            }
         }
         if (running.final_publication && running.outputs_ready && (!running.final_insertion || running.final_insertion->completed)) {
             cause_ = running.compute->results_ready();

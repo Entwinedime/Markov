@@ -60,6 +60,9 @@ public:
     virtual std::optional<graph::NodeId> prefill_result_ready() const = 0;
     virtual std::optional<graph::NodeId> results_ready() const = 0;
     virtual std::optional<graph::NodeId> sent() const = 0;
+
+    // Fine-grained execution returns pages through explicit allocator operations.
+    virtual bool grouped_release_complete() const { return false; }
 };
 
 } // namespace markov::trace_graph::planning
