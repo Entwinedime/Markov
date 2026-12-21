@@ -17,7 +17,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="markov", description="Plan trace-driven configuration prediction.")
     commands = parser.add_subparsers(dest="command", required=True)
     panel = commands.add_parser("panel", help="Open the local prediction and search task panel.")
-    panel.add_argument("--directory", type=Path, default=Path("data/panel"))
+    panel.add_argument("--directory", type=Path, default=Path("data/runs/panel"))
     panel.add_argument("--pool", type=Path, help="Offer a read-only scenario pool alongside ordinary requests.")
     panel.add_argument("--port", type=int, default=8765)
     preview = commands.add_parser("plan", help="Preview inputs and preparation without executing them.")

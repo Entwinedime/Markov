@@ -5,11 +5,11 @@
 
 ```bash
 examples/hicache_search/run.sh --model /path/to/Qwen3-32B \
-  --workload /path/to/workload.json --output data/hicache_search \
+  --workload /path/to/workload.json --output data/runs/hicache_search \
   --devices 0 1 --phase plan
 
 examples/hicache_search/run.sh --model /path/to/Qwen3-32B \
-  --workload /path/to/workload.json --output data/hicache_search --devices 0 1
+  --workload /path/to/workload.json --output data/runs/hicache_search --devices 0 1
 ```
 
 模型、workload 是必要输入。workload 沿用正式请求合同，控制请求数和每请求输出 tokens；
@@ -29,7 +29,7 @@ BurstGPT 只提供长度和顺序，这里的正文为独立生成，按串行�
 ```bash
 PYTHONPATH=python USE_TORCH=0 TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
   python3 examples/hicache_search/contracts.py \
-  --dataset /path/to/CUADv1.json --model /path/to/Qwen3-32B --output data/contracts
+  --dataset /path/to/CUADv1.json --model /path/to/Qwen3-32B --output data/runs/contracts
 ```
 
 在装有 tokenizer 的环境运行即可，不启动模型或设备。它保留完整合同和不同的原始问题，生成交替、长距离回访、分组切换三组各 512 请求，
@@ -40,7 +40,7 @@ PYTHONPATH=python USE_TORCH=0 TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
 
 ```bash
 PYTHONPATH=python python3 examples/hicache_search/calibration.py \
-  --settings /path/to/settings.json --output data/shared_extension \
+  --settings /path/to/settings.json --output data/runs/shared_extension \
   --models /path/to/selected_models.json --database /path/to/performance.sqlite --plan
 ```
 
@@ -95,7 +95,7 @@ source、共享补采和正常测量分别累计预算；设备任务串行，�
 
 ```bash
 examples/hicache_search/run.sh --model /path/to/Qwen3-32B \
-  --workload /path/to/workload.json --output data/budget_search \
+  --workload /path/to/workload.json --output data/runs/budget_search \
   --database /path/to/performance.sqlite --base-manifest /path/to/profile_manifest.json \
   --phase predict --method stratified --budgets 48 96 192 --seed 17
 ```
@@ -113,7 +113,7 @@ examples/hicache_search/run.sh --model /path/to/Qwen3-32B \
 
 ```bash
 PYTHONPATH=python python3 examples/hicache_search/compare.py \
-  --study /path/to/study.json --output data/comparison --jobs 3
+  --study /path/to/study.json --output data/runs/comparison --jobs 3
 ```
 
 study 使用 space、model、database、scenarios、workloads、sources、reference_reports、baseline_relative_limits、methods、prediction_budgets、seeds、prices 和 cpu_wall_limit_sec；prices 的每个情景是一组与 pricing 同形的七项单价，
@@ -125,7 +125,7 @@ study 使用 space、model、database、scenarios、workloads、sources、refere
 
 ```bash
 PYTHONPATH=python python3 examples/hicache_search/confirm.py \
-  --plan /path/to/confirmation_plan.json --output data/confirmation
+  --plan /path/to/confirmation_plan.json --output data/runs/confirmation
 ```
 
 plan 的 cases 预先列出 scene、target、roles、request、predicted_sec、applicable_limits_sec 和 hourly_cost_units；request 是正式 measure 请求，声明实际资源档位。
@@ -138,7 +138,7 @@ initial_repetitions、maximum_repetitions、extra_cv_ratio、near_ceiling_ratio�
 ```bash
 PYTHONPATH=python python3 examples/hicache_search/contracts_search.py \
   --settings /path/to/settings.json --workloads /path/to/contracts \
-  --models /path/to/selected_models.json --output data/contract_search --phase plan
+  --models /path/to/selected_models.json --output data/runs/contract_search --phase plan
 ```
 
 settings 可用 `"scenes": ["alternating"]` 只执行已准备输入的一部分；省略时使用 summary.json 中的全部场景。
@@ -178,4 +178,4 @@ requests 指向显式已有 manifest/models 的正式请求。代表点计入完
 完成后，在装有 Matplotlib 的 Python 环境运行 `python3 examples/hicache_search/full_scan_report.py --input /path/to/task.json`，
 读取结构化结果及窗口复核形成的 full_scan_qualification.json、source_qualification.json，导出候选 CSV、并列项、时间—费用/Pareto 图、工作量及运行开销报告。后处理设 4 GiB 地址空间上限。
 本例用于 ShareGPT、BurstGPT 长度回放和程序生成三类已完成面板，机制说明需对照实际工作计数；预测完成不授予正常精度或真实排名资格。
-本轮已固定的输入和复核证据位于 `data/workload_full_scan_current_20261111/execution/`；复现本轮应使用其中的冻结源码与模型，不能将当前工作区的新实现或模型混入旧批次。
+本轮已固定的输入和复核证据位于 `data/archive/search/workload_full_scan_current_20261111/execution/`；复现本轮应使用其中的冻结源码与模型，不能将当前工作区的新实现或模型混入旧批次。

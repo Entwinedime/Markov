@@ -12,10 +12,10 @@
 
 ```bash
 examples/hicache_matrix/run.sh --model /path/to/Qwen3-32B \
-  --output data/hicache_matrix --devices 0 1 --phase plan
+  --output data/runs/hicache_matrix --devices 0 1 --phase plan
 
 examples/hicache_matrix/run.sh --model /path/to/Qwen3-32B \
-  --output data/hicache_matrix --devices 0 1
+  --output data/runs/hicache_matrix --devices 0 1
 ```
 
 默认配方为 5 配置 × 3 workload，每个 base 预测其余四配置，共 60 cross；15 self 单列。
@@ -39,7 +39,7 @@ normal_repetitions_by_workload 可按 workload、配置名预定参考条件的�
 
 ```bash
 examples/hicache_matrix/run.sh --model /path/to/Qwen3-32B \
-  --output data/hicache_matrix --devices 0 1 --panel all
+  --output data/runs/hicache_matrix --devices 0 1 --panel all
 ```
 
 使用全部配方时可得到 186 条跨配置预测和 33 条同配置预测。这些数量只描述配方规模。对外登记在 [Markov 推理场景池](../../docs/design/user_contract.md#markov-推理场景池)，不同基准的预测可共享目标实测。
@@ -81,7 +81,7 @@ ShareGPT 的开发和确认请求来自不同会话。
 可在 `--exclude-selection` 后列出多份历史选择文件，并对应增加只读挂载：
 
 ```bash
-mkdir -p data/hicache_generalization
+mkdir -p data/runs/hicache_generalization
 docker run --rm --runtime runc --network none --memory 8g --cpus 2 \
   -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e PYTHONPATH=/opt/markov/python \
   --mount "type=bind,source=$PWD/python,target=/opt/markov/python,readonly" \
@@ -89,12 +89,12 @@ docker run --rm --runtime runc --network none --memory 8g --cpus 2 \
   --mount "type=bind,source=/path/to/Qwen3-32B,target=/model,readonly" \
   --mount "type=bind,source=/path/to/corpus.json,target=/corpus.json,readonly" \
   --mount "type=bind,source=/path/to/sharegpt_selection.json,target=/history.json,readonly" \
-  --mount "type=bind,source=$PWD/data/hicache_generalization,target=/output" \
+  --mount "type=bind,source=$PWD/data/runs/hicache_generalization,target=/output" \
   --entrypoint python3 markov-sglang:ubuntu22.04 /example/generalization.py \
   --model /model --dataset /corpus.json --output /output --exclude-selection /history.json
 
 examples/hicache_matrix/run.sh --model /path/to/Qwen3-32B \
-  --output data/hicache_generalization --recipe data/hicache_generalization/recipe.json \
+  --output data/runs/hicache_generalization --recipe data/runs/hicache_generalization/recipe.json \
   --models /path/to/selected_models.json --panel generalization --phase plan
 ```
 

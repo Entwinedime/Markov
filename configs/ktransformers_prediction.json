@@ -24,7 +24,7 @@
     {"name": "more_cpu_experts", "configuration": {"kt_num_gpu_experts": 24}}
   ],
   "performance": {
-    "database": "../data/kt_performance.sqlite",
+    "database": "../data/performance/ktransformers.sqlite",
     "sampling_budget": {
       "starts": 12,
       "wall_sec": 12000,
@@ -35,7 +35,7 @@
     }
   },
   "execution": {
-    "output": "../data/kt_prediction",
+    "output": "../data/runs/kt_prediction",
     "memory_limit_gib": 8,
     "kernel_cache_initial_state": "empty",
     "capture": {

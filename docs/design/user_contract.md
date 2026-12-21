@@ -190,7 +190,7 @@ base.configuration 提供 kt_weight_path 的绝对 GGUF 模板路径，以及 kt
 ## 本地用户面板
 
 ```bash
-scripts/markov.sh panel --directory data/panel --port 8765
+scripts/markov.sh panel --directory data/runs/panel --port 8765
 ```
 
 浏览器打开 http://127.0.0.1:8765。表单编辑 deployment、来源、workload、targets、输出和预算；原生配置与高级字段可展开编辑。
@@ -366,9 +366,9 @@ PYTHONPATH=python python3 examples/serving/compare.py --prediction "$report" --t
 某个请求执行了搜索时，在索引同一项增加 `"search_report": "运行目录/search/report.json"`。登记程序核对来源报告、候选、时间和内存。场景里的 `selection` 用于查看该候选在这次比较中的资格、建议、并列和约束，原始预测状态另列。换另一组资源上限时保留其搜索报告，场景池只选用一份，避免同一预测重复计数。
 
 ```bash
-PYTHONPATH=python python3 examples/serving/pool.py data/index.json --output data/catalog
-scripts/markov.sh panel --directory data/panel --pool data/catalog/pool.json
-PYTHONPATH=python python3 examples/serving/report.py data/catalog/predictions.csv > data/rescored.csv
+PYTHONPATH=python python3 examples/serving/pool.py /path/to/index.json --output data/runs/catalog
+scripts/markov.sh panel --directory data/runs/panel --pool data/runs/catalog/pool.json
+PYTHONPATH=python python3 examples/serving/report.py data/runs/catalog/predictions.csv > data/runs/rescored.csv
 ```
 
 [登记程序](../../examples/serving/pool.py)按有序输入、预热和正式边界、部署、生效配置、初始状态和环境归并目标。没有同等环境依据时应分别登记。面板可按来源、配置、实测状态和模型筛选。展开场景可查来源及报告位置，载入一个目标或同批配置会分配新的输出目录。实测、分数和用途均不会写入预测请求。登记文件与目录产物保留在本机，包含数据路径，不随代码分发。

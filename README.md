@@ -30,10 +30,12 @@ scripts/markov.sh plan --request configs/prediction.json
 
 采集需准备本机驱动、Docker、npu-smi、Linux flock 和适配的推理镜像。先核对 [SGLang 环境](docs/design/user_contract.md#sglang-输入分支观察) 或下文的 KT 部署步骤。把示例里的权重、专家文件、镜像、设备、输出目录和预算换成现场值，再运行 `plan`。预览会分别列出采集基准和补齐成本可能需要的卡数。Qwen 示例允许用到 8 张卡，实际需求取决于 TP 和已有数据。预览不占卡，设备空闲、权重完整性和服务能否装入仍要在运行时检查。
 
+示例把任务输出放在 `data/runs/`，共享性能库放在 `data/performance/`，两个目录按需创建。已有性能库可在请求中指定位置。继续旧面板任务时，用 `--directory` 指向原目录。
+
 本地浏览器面板使用同一条工作流，不需要安装前端依赖：
 
 ```bash
-scripts/markov.sh panel --directory data/panel --port 8765
+scripts/markov.sh panel --directory data/runs/panel --port 8765
 ```
 
 打开 http://127.0.0.1:8765，可导入请求、调整目标与预算、预览准备、运行预测或搜索，以及停止、继续和导出。
@@ -43,11 +45,13 @@ scripts/markov.sh panel --directory data/panel --port 8765
 已有实验可以放进 [Markov 推理场景池](docs/design/user_contract.md#markov-推理场景池)。在留有验收数据的服务器上，从仓库根目录运行下面的命令即可浏览全部场景。新部署可以省略 `--pool`，直接导入自己的请求。
 
 ```bash
-scripts/markov.sh panel --directory data/panel \
-  --pool data/scenario_pool_20261218/acceptance/catalog/pool.json
+scripts/markov.sh panel --directory data/runs/panel \
+  --pool data/delivery/catalog/pool.json
 ```
 
 点“浏览场景”，搜索“独立会话切片”，可按是否实测、是否有多个基准等条件筛选。“载入此目标”和“载入同批配置”都会复用已选基准。先点“预览准备”，核对需要的设备和采集额度，再提交。正常预测不需要目标实测。场景池和权重只保留在本机。
+
+现场交付文件从 `data/delivery/` 打开。历史实验按基线、分析、搜索和验收归入 `data/archive/`。场景池仍会读取归档中的请求和采集文件，请一并保留。旧脚本中的实验目录可按本机 `data/archive/paths.json` 更新。
 
 同一个请求可以采集 base 并预测，重复运行会复用相同输入的 base。
 
@@ -97,8 +101,8 @@ KT 可以从一份可用的预测请求生成线程、池数和驻留专家的�
 
 ```bash
 PYTHONPATH=python python3 examples/serving/kt_search.py \
-  --request /path/to/kt-request.json --output data/kt-selection --baseline 128 8 32
-scripts/markov.sh search --request data/kt-selection/search.json
+  --request /path/to/kt-request.json --output data/runs/kt-selection --baseline 128 8 32
+scripts/markov.sh search --request data/runs/kt-selection/search.json
 ```
 
 在面板导入生成的 `search.json` 也可操作。先看 `search/report.json` 的 `selected` 了解满足约束的最短时间方案，再看 `thread_only` 和 `recommended`。要严格按最短时间选择，将 `time_tolerance` 设为 0。资源预留、服务峰值、KV 容量和启动检查的用法见[有限资源搜索](docs/design/user_contract.md#有限资源搜索)。
@@ -111,7 +115,7 @@ scripts/markov.sh search --request data/kt-selection/search.json
 
 **选配置时要保留默认方案作对照。** 18 条跨配置预测中，13 条判断对了快慢方向。KT 混合长度请求上，主基准预计把每层驻留专家从 32 个减到 24 个能快 5.46%，实测平均慢了 1.97%。建议维持默认的 128 线程、8 池、32 驻留。整个场景池有 545 条可评分的预测，其中 3 条 KT 记录仍超过 15%。只有预测的候选不能计入精度。
 
-本机可直接打开 `data/scenario_pool_20261218/acceptance/report.html` 查看逐项误差、配置收益和预测开销。可携带的报告及脱敏表格在同目录的 `Markov-910B3-evidence.zip`，两者均不随 Git 分发。
+本机可直接打开 `data/delivery/report.html` 查看逐项误差、配置收益和预测开销。可携带的报告及脱敏表格在同目录的 `Markov-910B3-evidence.zip`，两者均不随 Git 分发。
 
 预测需使用与 base 一致的输入、ignore_eos 和输出数量。文本使用采集时记录的实际 token，不在预测容器加载 tokenizer。
 需要在准备结束后清空后台工作时，workload 设置 drain_before_formal=true；SGLang 以轻量状态等待 HiCache 空闲，预测保留同一控制语义。

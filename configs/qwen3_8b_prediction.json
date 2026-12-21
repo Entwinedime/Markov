@@ -56,7 +56,7 @@
     }
   ],
   "execution": {
-    "output": "../data/qwen3_8b_prediction",
+    "output": "../data/runs/qwen3_8b_prediction",
     "memory_limit_gib": 8,
     "kernel_cache_initial_state": "empty",
     "capture": {
@@ -85,7 +85,7 @@
     }
   },
   "performance": {
-    "database": "../data/performance.sqlite",
+    "database": "../data/performance/sglang.sqlite",
     "sampling_budget": {
       "starts": 32,
       "wall_sec": 10800,
